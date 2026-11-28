@@ -26,8 +26,18 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::object::This;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_KINDS: std::cell::Cell<Option<&'static [(u64, u32, u32)]>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The kinds copied back: (width, height, format).
 fn kinds() -> &'static [(u64, u32, u32)] {
+    #[cfg(test)]
+    if let Some(kinds) = TEST_KINDS.get() {
+        return kinds;
+    }
     static KINDS: OnceLock<Vec<(u64, u32, u32)>> = OnceLock::new();
     KINDS.get_or_init(|| {
         const DEFAULT: &str = "256x256f41,256x256f16,64x64f16,128x128f36";
@@ -122,55 +132,17 @@ impl Target {
     }
 
     pub(crate) fn owner(&self) -> usize { self.ticket.owner }
-}
 
-/// Read-back buffers free after their landings, by power-of-two size.
-static RESERVE: Mutex<Vec<(u64, ID3D12Resource)>> = Mutex::new(Vec::new());
-/// The most buffers and bytes kept for reuse.
-const RESERVE_MOST: (usize, u64) = (64, 64 << 20);
-
-/// A read-back buffer returned to [`RESERVE`] when its landing is done.
-struct Reserved {
-    size: u64,
-    buffer: Option<ID3D12Resource>,
-}
-
-impl Reserved {
-    fn new(host: &crate::host::Host, size: u64) -> Option<Self> {
-        // One power-of-two size serves the few texture shapes copied back.
-        let size = size.max(1);
-        let size = size.checked_next_power_of_two().unwrap_or(size);
-        let buffer = {
-            let mut reserve = RESERVE.lock().unwrap_or_else(|e| e.into_inner());
-            let at = reserve.iter().position(|(held, _)| *held == size);
-            at.map(|i| reserve.swap_remove(i).1)
-        };
-        let buffer = buffer.or_else(|| host.read_back_buffer(size))?;
-        Some(Self { size, buffer: Some(buffer) })
-    }
-
-    fn resource(&self) -> &ID3D12Resource {
-        self.buffer.as_ref().expect("a reserved buffer lives until its landing is done")
-    }
-}
-
-impl Drop for Reserved {
-    fn drop(&mut self) {
-        let Some(buffer) = self.buffer.take() else {
-            return;
-        };
-        let mut reserve = RESERVE.lock().unwrap_or_else(|e| e.into_inner());
-        let bytes = reserve.iter().fold(0u64, |all, (size, _)| all.saturating_add(*size));
-        // Reuse is bounded; what does not fit is released as before.
-        if reserve.len() < RESERVE_MOST.0 && bytes.saturating_add(self.size) <= RESERVE_MOST.1 {
-            reserve.push((self.size, buffer));
-        }
-    }
+    /// Whether the ticket is still valid: the texture's memory has not been
+    /// reused or remapped since it was registered. A stale target is
+    /// re-registered so the read-back tracks the memory the texture is in
+    /// now, not where it was when it was last written.
+    pub(crate) fn fresh(&self) -> bool { self.ticket.valid.load(Ordering::Acquire) }
 }
 
 /// The readback resources and the allocation the pixels belong to.
 pub(crate) struct Back {
-    buffer: Reserved,
+    buffer: crate::host::TextureReadback,
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
@@ -221,7 +193,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
             .checked_mul(u64::from(format.Depth))?;
         total = total.max(footprint.Offset.checked_add(pitched)?);
     }
-    let buffer = Reserved::new(host, total)?;
+    let buffer = host.texture_readback_buffer(total)?;
     for (i, footprint) in footprints.iter().enumerate() {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -262,12 +234,16 @@ pub(crate) fn land(back: Back) {
     if !crate::host::read_into(at as *const u8, &mut tiled) {
         return;
     }
+    let buffer = back.buffer.resource();
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
-    unsafe {
-        if back.buffer.resource().Map(0, None, Some(&mut data)).is_err() || data.is_null() {
-            return;
-        }
+    if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_err() {
+        return;
+    }
+    if data.is_null() {
+        // SAFETY: Map succeeded, even though it supplied no pointer.
+        unsafe { buffer.Unmap(0, None) };
+        return;
     }
     for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
         let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
@@ -280,19 +256,70 @@ pub(crate) fn land(back: Back) {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(?e, mip, slice, "a texture copied back could not be tiled"));
             // SAFETY: mapped above.
-            unsafe { back.buffer.resource().Unmap(0, None) };
+            unsafe { buffer.Unmap(0, None) };
             return;
         }
     }
     // SAFETY: mapped above.
-    unsafe { back.buffer.resource().Unmap(0, None) };
+    unsafe { buffer.Unmap(0, None) };
     crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
-        tracing::info!(copied, bytes = size, "texture readback landed");
+        let stats = back.buffer.stats();
+        tracing::info!(
+            copied,
+            bytes = size,
+            created = stats.created,
+            reused = stats.reused,
+            allocation_failures = stats.allocation_failures,
+            allocation_us = stats.allocation_us,
+            peak_allocation_us = stats.peak_allocation_us,
+            active_buffers = stats.active_buffers,
+            active_bytes = stats.active_bytes,
+            peak_active_bytes = stats.peak_active_bytes,
+            idle_bytes = stats.idle_bytes,
+            peak_idle_bytes = stats.peak_idle_bytes,
+            "texture readback landed"
+        );
     }
 }
 
+/// Register the initialized upload row copied by the host's test list as a
+/// linear 1×1 readback, so it goes through the real landing/reset path.
+#[cfg(test)]
+pub(crate) fn buffer_back_for_test(buffer: crate::host::TextureReadback, dst: &mut [u8; 256]) -> Back {
+    use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+    let layout = Layout::new(&Desc {
+        dimension: Dimension::Tex2d,
+        width: 1,
+        height: 1,
+        depth: 1,
+        mips: 1,
+        element_bytes: 4,
+        block: 1,
+        samples: 1,
+        swizzle: Swizzle::LINEAR,
+    }).unwrap();
+    assert_eq!(layout.size, dst.len() as u64);
+    let at = dst.as_mut_ptr() as usize;
+    Back {
+        buffer,
+        footprints: vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: 0,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                Width: 1,
+                Height: 1,
+                Depth: 1,
+                RowPitch: 256,
+            },
+        }],
+        rows: vec![1],
+        mips: 1,
+        layout,
+        ticket: track(at, at, at + dst.len()),
+    }
+}
 
 #[cfg(test)]
 mod tests {

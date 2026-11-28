@@ -163,6 +163,7 @@ fork's constant.
 | `VICTORY_SKIN_LAYERS=first\|all\|off` | which of the 13 layers get it: the first and 0 in the others (default), all (lit NPC faces there), none |
 | `VICTORY_SKIN_WIDE=1` | for `SKIN`-named materials too (the player's; see-through there) |
 | `VICTORY_AMBIENT_SLOTS=152,160,...` | the places of the resolve's images the light is raised in (176 alone) |
+| `VICTORY_AMBIENT_MARCH=<multiple>` | the in-scatter marched along rays is held to a multiple of the room's slow mean before it is rebuilt (off; needs the estimate, not `constant:`; about 1 to begin with) |
 
 It is off while the builder runs.
 

@@ -73,6 +73,9 @@ $set = [ordered]@{
     VICTORY_INDIRECT_WINDOW   = '1'
     VICTORY_INDIRECT_BATCH    = '2'
     VICTORY_NAN_SCRUB         = '1'
+    # The title ends itself when its main loop has not ticked for 30 s, as while its first frames
+    # wait for their pipelines on a cold cache; this keeps its watchdog starting over (build 1.0.2.1).
+    VICTORY_POKE              = 'b99f876b74d4a77f@71b6330:1'
     VICTORY_BAKE_SOURCES      = 'full'
     VICTORY_TEXTURE_DROP_MIPS = @{ '1' = '0'; '0.5' = '1'; '0.25' = '2' }[$p.Texture]
 }

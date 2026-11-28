@@ -12,7 +12,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
 $play = Join-Path $PSScriptRoot 'play-4gb.ps1'
 $memory = Join-Path $PSScriptRoot 'launcher-4gb.json'
-$saved = @{ Exe = ''; Quality = 'low'; Texture = '(profile)'; Render = '(profile)'; Water = $true; Extra = '' }
+$saved = @{ Exe = ''; Quality = 'low'; Texture = '(profile)'; Render = '(profile)'; Water = $true; Far = $false; Extra = '' }
 if (Test-Path $memory) {
     try { (Get-Content $memory -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $saved[$_.Name] = $_.Value } } catch {}
 }
@@ -60,22 +60,27 @@ $water = New-Object System.Windows.Forms.CheckBox
 $water.Text = "The sea's light (about 3 % of the frame)"; $water.Checked = [bool]$saved.Water
 $water.Location = New-Object System.Drawing.Point 150, 146; $water.AutoSize = $true
 $form.Controls.Add($water)
+# The title's own level-of-detail settings, lowered (play-4gb.ps1 -LessFar): fewer draws a frame.
+$far = New-Object System.Windows.Forms.CheckBox
+$far.Text = 'Less detail far away (fewer draws)'; $far.Checked = [bool]$saved.Far
+$far.Location = New-Object System.Drawing.Point 150, 164; $far.AutoSize = $true
+$form.Controls.Add($far)
 
-Add-Label 'Extra switches' 180
+Add-Label 'Extra switches' 198
 $hint = New-Object System.Windows.Forms.Label
 $hint.Text = "NAME=value,`none a line.`nEmpty value:`nswitch off."
-$hint.Location = New-Object System.Drawing.Point 12, 204; $hint.Size = New-Object System.Drawing.Size 132, 72
+$hint.Location = New-Object System.Drawing.Point 12, 222; $hint.Size = New-Object System.Drawing.Size 132, 72
 $hint.ForeColor = [System.Drawing.SystemColors]::GrayText
 $form.Controls.Add($hint)
 $extra = New-Object System.Windows.Forms.TextBox
 $extra.Multiline = $true; $extra.ScrollBars = 'Vertical'; $extra.AcceptsReturn = $true
-$extra.Location = New-Object System.Drawing.Point 150, 180; $extra.Size = New-Object System.Drawing.Size 398, 90
+$extra.Location = New-Object System.Drawing.Point 150, 198; $extra.Size = New-Object System.Drawing.Size 398, 90
 $extra.Font = New-Object System.Drawing.Font 'Consolas', 9; $extra.Text = $saved.Extra
 $form.Controls.Add($extra)
 
 $out = New-Object System.Windows.Forms.TextBox
 $out.Multiline = $true; $out.ReadOnly = $true; $out.ScrollBars = 'Vertical'
-$out.Location = New-Object System.Drawing.Point 12, 282; $out.Size = New-Object System.Drawing.Size 536, 140
+$out.Location = New-Object System.Drawing.Point 12, 300; $out.Size = New-Object System.Drawing.Size 536, 122
 $out.Font = New-Object System.Drawing.Font 'Consolas', 9
 $form.Controls.Add($out)
 
@@ -85,6 +90,7 @@ function Get-Arguments([switch]$Show) {
     if ($texture.SelectedItem -ne '(profile)') { $a.TextureScale = [string]$texture.SelectedItem }
     if ($render.SelectedItem -ne '(profile)') { $a.RenderScale = [string]$render.SelectedItem }
     if (-not $water.Checked) { $a.NoWaterLight = $true }
+    if ($far.Checked) { $a.LessFar = $true }
     $pairs = @($extra.Lines | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($pairs) { $a.More = $pairs }
     if ($Show) { $a.Show = $true }
@@ -92,7 +98,7 @@ function Get-Arguments([switch]$Show) {
 }
 function Save-Choices {
     @{ Exe = $exe.Text; Quality = [string]$quality.SelectedItem; Texture = [string]$texture.SelectedItem
-       Render = [string]$render.SelectedItem; Water = $water.Checked; Extra = $extra.Text } |
+       Render = [string]$render.SelectedItem; Water = $water.Checked; Far = $far.Checked; Extra = $extra.Text } |
         ConvertTo-Json | Set-Content $memory -Encoding UTF8
 }
 

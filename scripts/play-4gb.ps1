@@ -35,6 +35,9 @@ param(
     [int]$TextureBudgetMB,
     # Leaves the water's transmission programs untranslated, as before (dark sea, about 3 % less frame).
     [switch]$NoWaterLight,
+    # The title's own level-of-detail settings lowered (LOD scale 0.35 for Series S's 0.5, small objects
+    # culled 2.5 times sooner, vehicles half a level down): fewer draws a frame, less far away.
+    [switch]$LessFar,
     # The layer's executable; target\release\victory.exe of this checkout if not given, else
     # target\diag\victory.exe. The release build has no diagnostics counters in it and is the
     # faster of the two here.
@@ -86,6 +89,11 @@ if ($p.Render -eq '0.5') {
 # The three water transmission programs (the light through the sea, and underwater) translate on
 # 32-lane cards only with the wave-wide form tried last. Without them the sea is a dark grey-blue.
 if (-not $NoWaterLight) { $set.VICTORY_WAVE_WIDE = 'last' }
+if ($LessFar) {
+    $set.VICTORY_LOD_SCALE = '0.35'
+    $set.VICTORY_SMALL_CULL = '2.5'
+    $set.VICTORY_VEHICLE_LOD_BIAS = '0.5'
+}
 if ($p.Budget -gt 0) { $set.VICTORY_TEXTURE_BUDGET_MB = "$($p.Budget)" }
 # rt_off_hashes.txt: the ray-tracing resolves (trustno1-coder's list). rt_work_off_hashes.txt: work done
 # only for ray tracing, which does not run here: the 41 bvh_skinning programs (about 22 ms of card

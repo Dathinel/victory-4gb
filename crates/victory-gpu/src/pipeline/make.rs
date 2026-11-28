@@ -74,9 +74,32 @@ fn leave_out() -> &'static [String] {
     })
 }
 
+/// Names whose pipelines are left out in every build
+/// (`VICTORY_LEAVE_OUT_NAMES=<text>[,..]`): a pipeline with a shader, of any stage, whose
+/// container holds one of them. For whole features (a profile for small cards leaves the shadow
+/// casters out by `CascadeShadows,PS_shadow_`, 1,878 programs, more than a list of hashes
+/// fits in a variable). Texts under four bytes are ignored: they would match by accident.
+fn leave_out_names() -> &'static [Vec<u8>] {
+    static NAMES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    NAMES.get_or_init(|| names_of(&std::env::var("VICTORY_LEAVE_OUT_NAMES").unwrap_or_default()))
+}
+
+/// The names in a `VICTORY_LEAVE_OUT_NAMES` value.
+fn names_of(value: &str) -> Vec<Vec<u8>> {
+    value.split(',').map(|n| n.trim().as_bytes().to_vec()).filter(|n| n.len() >= 4).collect()
+}
+
+/// Whether a container holds one of `names`.
+fn holds_one_of(container: &[u8], names: &[Vec<u8>]) -> bool {
+    names.iter().any(|name| container.windows(name.len()).any(|w| w == name.as_slice()))
+}
+
 fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     if !leave_out().is_empty() && shaders.iter().any(|s| leave_out().contains(&s.hash)) {
         return Some("named in VICTORY_LEAVE_OUT, left out");
+    }
+    if !leave_out_names().is_empty() && shaders.iter().any(|s| holds_one_of(&s.container, leave_out_names())) {
+        return Some("holds a name in VICTORY_LEAVE_OUT_NAMES, left out");
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
@@ -681,5 +704,19 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+}
+
+#[cfg(test)]
+mod leave_out_names_tests {
+    use super::{holds_one_of, names_of};
+
+    #[test]
+    fn names_are_split_trimmed_and_short_ones_dropped() {
+        let names = names_of(" CascadeShadows , PS_shadow_,ab,,");
+        assert_eq!(names, vec![b"CascadeShadows".to_vec(), b"PS_shadow_".to_vec()]);
+        assert!(holds_one_of(b"..CS_CascadeShadows_Tiled_Wrapped..", &names));
+        assert!(!holds_one_of(b"..CS_TAA2_Resolve_Wrapped..", &names));
+        assert!(!holds_one_of(b"", &names));
     }
 }

@@ -11,8 +11,11 @@
                    let the game save, close it, then keep)
     -Use <name>    puts scene <name> back as the saves; what was there goes to scene
                    "before-<name>" first, so nothing is lost
-    -Fresh         a new game: the saves go to scene "before-fresh" and the save containers are
-                   removed, so the title starts from its beginning (its settings are left)
+    -Fresh         a new game: the saves go to scene "before-fresh" and the save slots (the
+                   SARC* containers) are removed, so the title starts from its beginning. The
+                   player's profile and settings containers stay: the profile holds what the
+                   player has already agreed to on the title's first screens, and without it the
+                   title stops there again
     -Export <name> -To <zip>   a scene as a ZIP, to pass to someone with the same game version
     -Import <zip>  -As <name>  a scene from such a ZIP
 
@@ -83,13 +86,13 @@ elseif ($Use) {
 elseif ($Fresh) {
     Assert-Stopped
     if (@(Get-Saves)) { Copy-ToScene 'before-fresh' }
-    # A container is a folder two levels under a user's folder; the settings one stays.
+    # A container is a folder two levels under a user's folder; only the save slots go.
     foreach ($s in Get-Saves) {
         Get-ChildItem $s.Path -Directory | ForEach-Object { Get-ChildItem $_.FullName -Directory } |
             ForEach-Object { Get-ChildItem $_.FullName -Directory } |
-            Where-Object { $_.Name -notlike 'Settings*' } | Remove-Item -Recurse -Force
+            Where-Object { $_.Name -like 'SARC*' } | Remove-Item -Recurse -Force
     }
-    "a new game: the save containers are gone (what was there: scene 'before-fresh'); settings kept"
+    "a new game: the save slots are gone (what was there: scene 'before-fresh'); profile and settings kept"
 }
 elseif ($Export) {
     Assert-Name $Export

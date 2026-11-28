@@ -73,6 +73,10 @@ $set = [ordered]@{
     VICTORY_INDIRECT_WINDOW   = '1'
     VICTORY_INDIRECT_BATCH    = '2'
     VICTORY_NAN_SCRUB         = '1'
+    # The title ends itself when its main loop has not ticked for 30 s, as while its first frames
+    # wait for their pipelines on a cold shader cache (a crash in the first cutscene); with bit 0 of
+    # title+0x71b6330 kept set its watchdog starts over (build 1.0.2.1).
+    VICTORY_POKE              = '71b6330:1'
     VICTORY_BAKE_SOURCES      = 'full'
     VICTORY_TEXTURE_DROP_MIPS = @{ '1' = '0'; '0.5' = '1'; '0.25' = '2' }[$p.Texture]
 }

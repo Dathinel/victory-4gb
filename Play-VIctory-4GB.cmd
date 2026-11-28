@@ -1,8 +1,29 @@
 @echo off
 setlocal EnableExtensions DisableDelayedExpansion
-if not defined VICTORY_GAME_DIR set "VICTORY_GAME_DIR=C:\Users\Léo\Downloads\GTA\GTA6.Xbox.v1.0.2.1-CYBERLEEK"
+rem The title's folder: VICTORY_GAME_DIR, else game_dir in victory.toml.
+set "_cfg_game_dir="
+if not defined VICTORY_GAME_DIR if exist "%~dp0victory.toml" (
+  for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%~dp0victory.toml") do (
+    for /f "tokens=1" %%K in ("%%A") do if /i "%%K"=="game_dir" (
+      for /f "tokens=* delims= " %%V in ("%%B") do set "_cfg_game_dir=%%~V"
+    )
+  )
+)
+if defined _cfg_game_dir set "VICTORY_GAME_DIR=%_cfg_game_dir:'=%"
+if not defined VICTORY_GAME_DIR (
+  echo Set VICTORY_GAME_DIR or game_dir in victory.toml to the folder containing your title executable. 1>&2
+  exit /b 2
+)
+if not exist "%VICTORY_GAME_DIR%\game_scarlett_master.exe" (
+  echo game_scarlett_master.exe not found in VICTORY_GAME_DIR: "%VICTORY_GAME_DIR%" 1>&2
+  exit /b 2
+)
 set "runner=%~dp0target\release\victory.exe"
 if not exist "%runner%" set "runner=%~dp0victory-3d-rtx-pareto-residency.exe"
+if not exist "%runner%" (
+  echo victory.exe not found: build it first with cargo build --release --locked -p victory ^(see README.md^). 1>&2
+  exit /b 2
+)
 
 set "VICTORY_CACHE_DIR=%LOCALAPPDATA%\VIctory\cache-pareto"
 set "VICTORY_AMBIENT_AIR=1.5"
@@ -19,16 +40,35 @@ set "VICTORY_INDIRECT_BATCH=2"
 set "VICTORY_MAP_THREADS=1"
 set "VICTORY_CARD_AWAKE=1"
 set "VICTORY_SHOW_AFTER=1"
-set "VICTORY_THIN=1"
-set "VICTORY_JOIN_PARTS=8"
-set "VICTORY_UPLOAD_AHEAD=1"
+if not defined VICTORY_THIN set "VICTORY_THIN=0"
+if not defined VICTORY_JOIN_PARTS set "VICTORY_JOIN_PARTS=0"
+if not defined VICTORY_LIBRARY_STORE_LATER set "VICTORY_LIBRARY_STORE_LATER=1"
+if not defined VICTORY_PIPELINE_WAIT_MS set "VICTORY_PIPELINE_WAIT_MS=0"
+if not defined VICTORY_PORT_GUARD set "VICTORY_PORT_GUARD=1"
+if not defined VICTORY_PORT_JOURNAL set "VICTORY_PORT_JOURNAL=1"
+if not defined VICTORY_PORT_CONSTANTS set "VICTORY_PORT_CONSTANTS=0"
+if not defined VICTORY_PORT_CBV set "VICTORY_PORT_CBV=0"
+if not defined VICTORY_UPLOAD_AHEAD set "VICTORY_UPLOAD_AHEAD=1"
 set "VICTORY_LEVELS_ON_DEMAND=1"
 
 :: 4 GB VRAM tuning: reduce card-buffer thrashing and driver background recompile threads
 set "VICTORY_CARD_BUFFERS_MIN_KB=4096"
 set "VICTORY_CARD_BUFFERS_MB=256"
 set "VICTORY_D3D12_BACKGROUND=0"
+rem The title ends itself (a write to 0 at +0x23cf683) when its main loop has
+rem not ticked for 30 s, as while its first frames wait for their compute
+rem pipelines: while bit 0 of title+0x71b6330 is set its watchdog starts over.
+if not defined VICTORY_POKE set "VICTORY_POKE=b99f876b74d4a77f@71b6330:1"
 if not defined VICTORY_LOG set "VICTORY_LOG=warn"
 
+rem Every session logs to logs\session-<date>-<time>.log beside this launcher
+rem (the newest 20 are kept), so a run can be looked at after the window is
+rem closed. Set VICTORY_LOG_FILE yourself to log elsewhere.
+if not defined VICTORY_LOG_FILE (
+  if not exist "%~dp0logs" mkdir "%~dp0logs"
+  for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyyMMdd-HHmmss"') do set "VICTORY_LOG_FILE=%~dp0logs\session-%%t.log"
+  powershell -NoProfile -Command "Get-ChildItem -LiteralPath '%~dp0logs' -Filter 'session-*.log' | Sort-Object LastWriteTime -Descending | Select-Object -Skip 19 | Remove-Item -Force"
+)
+echo Logging to "%VICTORY_LOG_FILE%"
 "%runner%" run "%VICTORY_GAME_DIR%\game_scarlett_master.exe" --console series-s --execute
 exit /b %errorlevel%

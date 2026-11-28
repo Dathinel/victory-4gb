@@ -82,3 +82,5 @@ Thumbs.db
 
 # the window launcher's remembered choices (local paths)
 /scripts/launcher-4gb.json
+# Play-session logs written by the Play-VIctory*.cmd launchers
+/logs/

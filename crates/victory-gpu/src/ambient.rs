@@ -174,6 +174,12 @@ enum Set {
 
 fn parse(set: &str) -> Set {
     let set = set.trim();
+    if set.is_empty() {
+        return Set::Estimate(1.0);
+    }
+    if set == "off" || set == "0" {
+        return Set::Off;
+    }
     let number = |t: &str| t.trim().parse::<f32>().ok().filter(|v| v.is_finite() && *v > 0.0);
     match set.strip_prefix("constant:") {
         Some(level) => number(level).map_or(Set::Off, Set::Constant),
@@ -193,6 +199,23 @@ pub(crate) fn on() -> bool {
 
 /// The most the air scatters, as a multiple of the light around
 /// (`VICTORY_AMBIENT_AIR=<multiple>`; unset or 0: what the title has).
+/// `VICTORY_AMBIENT_FLOOR=<level>` (with `VICTORY_AMBIENT` a number): the
+/// estimate of the diffuse light is at least that constant, shaded in
+/// creases as the constant stand-in is. The estimate follows the light the
+/// visible surfaces send out, which is direct light only: a room lit mostly
+/// by light that bounced (the prologue's cell, lit from one window) gets
+/// almost none and its people stay silhouettes. Unset or 0: no floor.
+fn floor() -> f32 {
+    static FLOOR: OnceLock<f32> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_FLOOR")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(0.0)
+    })
+}
+
 fn air() -> f32 {
     static SET: OnceLock<f32> = OnceLock::new();
     *SET.get_or_init(|| {
@@ -287,7 +310,12 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
+// (One word, two readers: the skin fill's program is itself named `fill`.)
+#ifdef FILL
     float follow; float most; float air; float first_only;
+#else
+    float follow; float most; float air; float fill;
+#endif
     float jump;
 };
 Texture2D<float> depth : register(t0);
@@ -394,11 +422,16 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     uint w, h, d;
     scattered.GetDimensions(w, h, d);
     if (at.x >= w || at.y >= h || at.z >= d) return;
-    uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
-    uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
-    float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap;
+    if (constant > 0.0) {
+        cap = air * constant;
+    } else {
+        uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
+        uint at0 = (q.y * PX + q.x) * 3;
+        float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+        float far = float(at.z) / float(d);
+        cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    }
     float3 c = scattered[at];
     // A NaN or infinity in the air is summed along every view ray through
     // it: black or white patches floating in the room (tested as in `keep`).
@@ -521,6 +554,9 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    found = any((asuint(found) & 0x7f800000u) == 0x7f800000u) ? 0.0 : max(found, 0.0);
+    // At least the floor (`VICTORY_AMBIENT_FLOOR`), shaded in creases as the rest.
+    found = max(found, float3(1.0, 0.98, 0.94) * fill * open);
     float3 was = unpack(light[p]);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -695,7 +731,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     if role != Role::Radiance && constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
         return false;
     }
-    if role == Role::March || role == Role::Air && (constant > 0.0 || air() == 0.0) {
+    if role == Role::March || role == Role::Air && air() == 0.0 {
         return false;
     }
     static SAID: Mutex<u32> = Mutex::new(0);
@@ -723,6 +759,9 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     }
     words[9] = most().to_bits();
     words[10] = air().to_bits();
+    if role == Role::Resolve {
+        words[11] = floor().to_bits();
+    }
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
@@ -731,7 +770,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 13, words.as_ptr().cast(), 0);
-        if let Some(depth) = views.depth {
+        // Only the resolve reads depth. The radiance and air roles have
+        // only an image UAV, which is not a valid descriptor for this SRV
+        // range even when their shaders leave the range unused.
+        if let (Role::Resolve, Some(depth)) = (role, views.depth) {
             l.SetComputeRootDescriptorTable(1, depth);
         }
         l.SetComputeRootDescriptorTable(2, views.image);
@@ -951,7 +993,7 @@ mod tests {
 
     #[test]
     fn settings() {
-        assert_eq!(parse(""), Set::Off);
+        assert_eq!(parse(""), Set::Estimate(1.0));
         assert_eq!(parse("off"), Set::Off);
         assert_eq!(parse("0"), Set::Off);
         assert_eq!(parse("0.8"), Set::Estimate(0.8));
@@ -997,5 +1039,123 @@ mod tests {
         make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
         // (Made only with its switch on, so compiled here by itself.)
         crate::host::compile(&format!("#define MARCH\n{SOURCE}"), s!("clear_march"), s!("cs_5_1")).expect("the march clamp");
+    }
+
+    /// Run explicitly with diagnostics, VICTORY_D3D12_DEBUG=1,
+    /// VICTORY_AMBIENT=1 and VICTORY_AMBIENT_AIR=1.5, without the game.
+    #[test]
+    #[ignore = "requires a real GPU, the debug layer and explicit ambient settings"]
+    fn radiance_and_air_do_not_bind_uavs_as_depth() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+
+        assert_eq!(set(), Set::Estimate(1.0));
+        assert_eq!(air(), 1.5);
+        let host = host().expect("real D3D12 device required");
+        let queue: ID3D12InfoQueue = host.device.cast().expect("enable the D3D12 debug layer");
+        let pass = pass().unwrap();
+        let list = host.new_list().unwrap();
+        let (zero, data) = host.upload_buffer(CELL_BYTES + POINT_BYTES).unwrap();
+        // SAFETY: the upload mapping covers both complete buffers.
+        unsafe {
+            std::ptr::write_bytes(data, 0, (CELL_BYTES + POINT_BYTES) as usize);
+            for (buffer, offset, size) in [(&pass.cells, 0, CELL_BYTES), (&pass.points, CELL_BYTES, POINT_BYTES)] {
+                list.list.ResourceBarrier(&[crate::host::transition(buffer,
+                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                list.list.CopyBufferRegion(buffer, 0, &zero, offset, size);
+                list.list.ResourceBarrier(&[crate::host::transition(buffer,
+                    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            }
+        }
+        let mean_back = host.read_back_buffer(16).unwrap();
+        let image_back = host.read_back_buffer(4 * 256).unwrap();
+        let mut kept = Vec::new();
+        for (role, dimension, value) in [
+            (Role::Radiance, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 1.0),
+            (Role::Air, D3D12_RESOURCE_DIMENSION_TEXTURE3D, 4.0),
+        ] {
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: dimension, Width: 4, Height: 4, DepthOrArraySize: 1, MipLevels: 1,
+                Format: DXGI_FORMAT_R11G11B10_FLOAT, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ..Default::default()
+            };
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: sized descriptors and live outputs; one immutable UAV per image.
+            let (texture, gpu_heap, cpu_heap) = unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut texture).unwrap();
+                let texture = texture.unwrap();
+                let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default()
+                };
+                let cpu_heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&heap_desc).unwrap();
+                let gpu_heap: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, ..heap_desc
+                }).unwrap();
+                for heap in [&cpu_heap, &gpu_heap] {
+                    host.device.CreateUnorderedAccessView(&texture, None::<&ID3D12Resource>, None, heap.GetCPUDescriptorHandleForHeapStart());
+                }
+                list.list.SetDescriptorHeaps(&[Some(gpu_heap.clone())]);
+                list.list.ClearUnorderedAccessViewFloat(gpu_heap.GetGPUDescriptorHandleForHeapStart(),
+                    cpu_heap.GetCPUDescriptorHandleForHeapStart(), &texture, &[value; 4], &[]);
+                (texture, gpu_heap, cpu_heap)
+            };
+            // The title passes only its image UAV for these roles. That
+            // handle must never be bound to the unused depth SRV parameter.
+            let image = unsafe { gpu_heap.GetGPUDescriptorHandleForHeapStart() };
+            assert!(after(&list, role, &Views { image, depth: Some(image), size: [4, 4], slices: 1 }));
+            assert_eq!(host.log_messages(), None, "ambient recording must have no debug-layer errors");
+            if role == Role::Air {
+                // SAFETY: all writes precede these copies; aligned footprints cover the images.
+                unsafe {
+                    list.list.ResourceBarrier(&[
+                        crate::host::transition(&pass.cells, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                        crate::host::transition(&texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    ]);
+                    list.list.CopyBufferRegion(&mean_back, 0, &pass.cells, CELLS * 16, 16);
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&image_back), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: desc.Format, Width: 4, Height: 4, Depth: 1, RowPitch: 256,
+                            },
+                        } },
+                    };
+                    let src = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&texture), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                    list.list.ResourceBarrier(&[crate::host::transition(&pass.cells,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                }
+            }
+            kept.push((texture, gpu_heap, cpu_heap));
+        }
+        list.close();
+        assert_eq!(host.log_messages(), None);
+        host.execute_sync_internal(&list);
+        // Submission logs and clears its queue, so inspect new messages and
+        // also check the computed values, rather than trusting a clean log alone.
+        assert_eq!(host.log_messages(), None);
+        // SAFETY: completed readbacks, within their mappings.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            mean_back.Map(0, None, Some(&mut data)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(data.cast::<f32>(), 4), &[1.0; 4]);
+            mean_back.Unmap(0, None);
+            image_back.Map(0, None, Some(&mut data)).unwrap();
+            let words = std::slice::from_raw_parts(data.cast::<u32>(), 256);
+            for y in 0..4 {
+                for x in 0..4 {
+                    // R11G11B10_FLOAT encoding of (1.5, 1.5, 1.5).
+                    assert_eq!(words[y * 64 + x], 0x7c1f_03e0);
+                }
+            }
+            image_back.Unmap(0, None);
+            assert!(host.device.GetDeviceRemovedReason().is_ok());
+            queue.ClearStoredMessages();
+        }
     }
 }

@@ -9284,26 +9284,24 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
-        let ahead = spans.len() > 1;
+        let ahead = spans.len() > 1 && !crate::watch::journal_kept();
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        let chunk_len = crate::shadow::wide_chunk(spans.len());
+        let span_chunks = spans.len().div_ceil(chunk_len);
+        crate::shadow::wide_each(due.len() + span_chunks, move |i| {
             // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
+            let Some(chunk) = i.checked_sub(due.len()) else {
                 due[i].refresh();
                 return;
             };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Self::update(shadow, *from, *to);
+            let start = chunk * chunk_len;
+            let end = (start + chunk_len).min(spans.len());
+            Self::refresh_span_chunk(&spans[start..end], many);
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -9427,6 +9425,28 @@ impl Batch {
         }
     }
 
+    fn refresh_span_chunk(
+        items: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+        skip_unchanged: bool,
+    ) {
+        #[cfg(feature = "diagnostics")]
+        let mut skipped = 0u64;
+        for (shadow, from, to) in items {
+            if skip_unchanged && shadow.nothing_new(*from, *to - *from) {
+                #[cfg(feature = "diagnostics")]
+                {
+                    skipped += 1;
+                }
+                continue;
+            }
+            Self::update(shadow, *from, *to);
+        }
+        #[cfg(feature = "diagnostics")]
+        if skipped != 0 {
+            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+        }
+    }
+
     fn flush_all(&mut self) {
         // Most of a flush's copies are as they were: they are told so here,
         // from what the submission's asking found, before anything is asked
@@ -9447,7 +9467,7 @@ impl Batch {
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = self.refreshes.len() > 1 && !crate::watch::journal_kept();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -9468,16 +9488,14 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
+                // A chunk to a free thread, not an atomic claim per copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
-                        #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    Self::update(shadow, *from, *to);
+                let chunk_len = crate::shadow::wide_chunk(refreshes.len());
+                let skip_check = refreshes.len() > FEW || beside;
+                crate::shadow::wide_each(refreshes.len().div_ceil(chunk_len), move |chunk| {
+                    let start = chunk * chunk_len;
+                    let end = (start + chunk_len).min(refreshes.len());
+                    Self::refresh_span_chunk(&refreshes[start..end], skip_check);
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self

@@ -244,6 +244,75 @@ pub fn picker_code(kind: u32) -> Vec<u8> {
     c
 }
 
+/// The title's own level-of-detail settings, as `CSettingsManager::ApplySettings` (+0x22434a0,
+/// build 1.0.2.1) hands them on; each off without its switch. After ToLIManl/VIctory-Hydra
+/// ecbd78be, which measured 34 % fewer draws with 0.35, 2.5 and 0.5 on an RTX 3060.
+/// - `VICTORY_LOD_SCALE=<0.05 to 1>`: the world's `<lodScale>` (Series S ships 0.5).
+/// - `VICTORY_SMALL_CULL=<0.25 to 16>`: `<smallCullThreshold>` (1 as shipped; more leaves small
+///   far objects out).
+/// - `VICTORY_VEHICLE_LOD_BIAS=<-2 to 4>`: `<vehicleLodBias>` (0 as shipped).
+fn asked_setting(name: &str, range: std::ops::RangeInclusive<f32>) -> Option<f32> {
+    let spec = std::env::var(name).ok()?;
+    let v = parse_setting(&spec, range.clone());
+    if v.is_none() && !spec.trim().is_empty() {
+        eprintln!("VIctory: {name}={spec}: expected {} to {}", range.start(), range.end());
+    }
+    v
+}
+
+pub fn parse_setting(spec: &str, range: std::ops::RangeInclusive<f32>) -> Option<f32> {
+    spec.trim().parse::<f32>().ok().filter(|v| range.contains(v))
+}
+
+/// +0x224360a: `vmovss xmm0, [rsi+0xd4]; vmovss [+0xa15e200], xmm0` (the call after it makes
+/// the distance from xmm0).
+pub const LOD_SCALE: Site = Site {
+    at: 0x224360a,
+    what: "world LOD scale",
+    bytes: &[0xc5, 0xfa, 0x10, 0x86, 0xd4, 0x00, 0x00, 0x00, 0xc5, 0xfa, 0x11, 0x05, 0xe6, 0xab, 0xf1, 0x07],
+};
+/// +0x2243651: `vmovss xmm0, [rsi+0x10c]; vmovss [+0x684984c], xmm0`.
+pub const SMALL_CULL: Site = Site {
+    at: 0x2243651,
+    what: "small-object cull threshold",
+    bytes: &[0xc5, 0xfa, 0x10, 0x86, 0x0c, 0x01, 0x00, 0x00, 0xc5, 0xfa, 0x11, 0x05, 0xeb, 0x61, 0x60, 0x04],
+};
+/// +0x2243720: `vmovss xmm0, [rsi+0x184]; call +0x5eef340` (which stores xmm0 at +0x8fe0850).
+pub const VEHICLE_LOD_BIAS: Site = Site {
+    at: 0x2243720,
+    what: "vehicle LOD bias",
+    bytes: &[0xc5, 0xfa, 0x10, 0x86, 0x84, 0x01, 0x00, 0x00, 0xe8, 0x13, 0xbc, 0xca, 0x03],
+};
+
+/// `mov eax, imm32; mov [+0xa15e200], eax; vmovd xmm0, eax; nop`.
+pub fn lod_scale_code(scale: f32) -> Vec<u8> {
+    let disp = (0xa15e200i64 - (LOD_SCALE.at as i64 + 11)) as i32;
+    let mut c = vec![0xb8];
+    c.extend_from_slice(&scale.to_le_bytes());
+    c.extend_from_slice(&[0x89, 0x05]);
+    c.extend_from_slice(&disp.to_le_bytes());
+    c.extend_from_slice(&[0xc5, 0xf9, 0x6e, 0xc0, 0x90]);
+    c
+}
+
+/// `mov dword ptr [global], imm32` and no-operations up to `len` bytes.
+fn store_code(site: &Site, global: usize, value: f32) -> Vec<u8> {
+    let disp = (global as i64 - (site.at as i64 + 10)) as i32;
+    let mut c = vec![0xc7, 0x05];
+    c.extend_from_slice(&disp.to_le_bytes());
+    c.extend_from_slice(&value.to_le_bytes());
+    c.resize(site.bytes.len(), 0x90);
+    c
+}
+
+pub fn small_cull_code(threshold: f32) -> Vec<u8> {
+    store_code(&SMALL_CULL, 0x684984c, threshold)
+}
+
+pub fn vehicle_lod_bias_code(bias: f32) -> Vec<u8> {
+    store_code(&VEHICLE_LOD_BIAS, 0x8fe0850, bias)
+}
+
 /// Compares `site`'s bytes in the image of `size` bytes at `base`.
 ///
 /// # Safety
@@ -313,6 +382,15 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
     if let Some(kind) = asked_upscaler() {
         asked.push((&PICKER, picker_code(kind), format!("returns {kind}")));
     }
+    if let Some(v) = asked_setting("VICTORY_LOD_SCALE", 0.05..=1.0) {
+        asked.push((&LOD_SCALE, lod_scale_code(v), format!("{v}")));
+    }
+    if let Some(v) = asked_setting("VICTORY_SMALL_CULL", 0.25..=16.0) {
+        asked.push((&SMALL_CULL, small_cull_code(v), format!("{v}")));
+    }
+    if let Some(v) = asked_setting("VICTORY_VEHICLE_LOD_BIAS", -2.0..=4.0) {
+        asked.push((&VEHICLE_LOD_BIAS, vehicle_lod_bias_code(v), format!("{v}")));
+    }
     for (site, code, value) in asked {
         // SAFETY: the caller's promise.
         let done = unsafe { write(base, size, site, &code) };
@@ -329,6 +407,32 @@ pub unsafe fn apply_asked(base: usize, size: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lod_settings_are_stored_as_constants_in_the_bytes_compared() {
+        assert_eq!(parse_setting(" 0.35 ", 0.05..=1.0), Some(0.35));
+        assert_eq!(parse_setting("2", 0.05..=1.0), None);
+        let lod = lod_scale_code(0.35);
+        assert_eq!(lod.len(), LOD_SCALE.bytes.len());
+        assert_eq!(lod[1..5], 0.35f32.to_le_bytes());
+        // the store names the same global as the title's own store (rip-relative from its end)
+        let own = i32::from_le_bytes(LOD_SCALE.bytes[12..16].try_into().unwrap()) as i64 + LOD_SCALE.at as i64 + 16;
+        let ours = i32::from_le_bytes(lod[7..11].try_into().unwrap()) as i64 + LOD_SCALE.at as i64 + 11;
+        assert_eq!((own, ours), (0xa15e200, 0xa15e200));
+        let cull = small_cull_code(2.5);
+        assert_eq!(cull.len(), SMALL_CULL.bytes.len());
+        let own = i32::from_le_bytes(SMALL_CULL.bytes[12..16].try_into().unwrap()) as i64 + SMALL_CULL.at as i64 + 16;
+        let ours = i32::from_le_bytes(cull[2..6].try_into().unwrap()) as i64 + SMALL_CULL.at as i64 + 10;
+        assert_eq!((own, ours), (0x684984c, 0x684984c));
+        assert_eq!(cull[6..10], 2.5f32.to_le_bytes());
+        let bias = vehicle_lod_bias_code(0.5);
+        assert_eq!(bias.len(), VEHICLE_LOD_BIAS.bytes.len());
+        // the title's call goes to +0x5eef340, which stores at +0x8fe0850
+        let call = i32::from_le_bytes(VEHICLE_LOD_BIAS.bytes[9..13].try_into().unwrap()) as i64 + VEHICLE_LOD_BIAS.at as i64 + 13;
+        assert_eq!(call, 0x5eef340);
+        let ours = i32::from_le_bytes(bias[2..6].try_into().unwrap()) as i64 + VEHICLE_LOD_BIAS.at as i64 + 10;
+        assert_eq!(ours, 0x8fe0850);
+    }
 
     #[test]
     fn switches_parse() {

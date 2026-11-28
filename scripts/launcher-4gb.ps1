@@ -65,7 +65,7 @@ $form.Controls.Add($from)
 $scene = New-Object System.Windows.Forms.ComboBox
 $scene.DropDownStyle = 'DropDownList'; $scene.Location = New-Object System.Drawing.Point 330, 80; $scene.Width = 218
 function Update-Scenes {
-    $scene.Items.Clear(); [void]$scene.Items.Add('(the saves as they are)')
+    $scene.Items.Clear(); [void]$scene.Items.Add('(the saves as they are)'); [void]$scene.Items.Add('(a new game)')
     if (Test-Path $scenesRoot) {
         Get-ChildItem $scenesRoot -Directory | Where-Object { $_.Name -notlike '.import-*' } | Sort-Object Name |
             ForEach-Object { [void]$scene.Items.Add($_.Name) }
@@ -138,7 +138,10 @@ $start.Text = 'Start'; $start.Location = New-Object System.Drawing.Point 428, 43
 $start.Add_Click({
     $a = Get-Arguments
     if (-not (Test-Path $a.Exe)) { $out.Text = "No game executable at '$($a.Exe)'. Use Browse."; return }
-    if ($scene.SelectedIndex -gt 0) {
+    if ($scene.SelectedIndex -eq 1) {
+        try { $out.Text = (& $scenesScript -Fresh | Out-String) } catch { $out.Text = "$_"; return }
+    }
+    elseif ($scene.SelectedIndex -gt 1) {
         try { $out.Text = (& $scenesScript -Use ([string]$scene.SelectedItem) | Out-String) } catch { $out.Text = "$_"; return }
     }
     Save-Choices

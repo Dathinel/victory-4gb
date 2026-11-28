@@ -56,6 +56,34 @@ $texture = Add-Combo 80 @('(profile)', '1', '0.5', '0.25') $saved.Texture
 Add-Label 'Render scale' 114
 $render = Add-Combo 112 @('(profile)', '0.5', 'native') $saved.Render
 
+# Scenes: named copies of the saves (scenes-4gb.ps1), to start at a chosen point of the game.
+$scenesScript = Join-Path $PSScriptRoot 'scenes-4gb.ps1'
+$scenesRoot = Join-Path $(if ($env:VICTORY_HOME) { $env:VICTORY_HOME } else { Join-Path $env:LOCALAPPDATA 'victory' }) 'scenes'
+$from = New-Object System.Windows.Forms.Label
+$from.Text = 'Start from'; $from.Location = New-Object System.Drawing.Point 330, 51; $from.AutoSize = $true
+$form.Controls.Add($from)
+$scene = New-Object System.Windows.Forms.ComboBox
+$scene.DropDownStyle = 'DropDownList'; $scene.Location = New-Object System.Drawing.Point 330, 80; $scene.Width = 218
+function Update-Scenes {
+    $scene.Items.Clear(); [void]$scene.Items.Add('(the saves as they are)')
+    if (Test-Path $scenesRoot) {
+        Get-ChildItem $scenesRoot -Directory | Where-Object { $_.Name -notlike '.import-*' } | Sort-Object Name |
+            ForEach-Object { [void]$scene.Items.Add($_.Name) }
+    }
+    $scene.SelectedIndex = 0
+}
+Update-Scenes
+$form.Controls.Add($scene)
+$keep = New-Object System.Windows.Forms.Button
+$keep.Text = 'Keep the saves as a scene...'; $keep.Location = New-Object System.Drawing.Point 330, 110; $keep.Width = 218
+$keep.Add_Click({
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    $name = [Microsoft.VisualBasic.Interaction]::InputBox('A name for the point of the game the saves are at now:', 'Keep as a scene', '')
+    if (-not $name) { return }
+    try { $out.Text = (& $scenesScript -Keep $name | Out-String); Update-Scenes } catch { $out.Text = "$_" }
+})
+$form.Controls.Add($keep)
+
 $water = New-Object System.Windows.Forms.CheckBox
 $water.Text = "The sea's light (about 3 % of the frame)"; $water.Checked = [bool]$saved.Water
 $water.Location = New-Object System.Drawing.Point 150, 146; $water.AutoSize = $true
@@ -110,6 +138,9 @@ $start.Text = 'Start'; $start.Location = New-Object System.Drawing.Point 428, 43
 $start.Add_Click({
     $a = Get-Arguments
     if (-not (Test-Path $a.Exe)) { $out.Text = "No game executable at '$($a.Exe)'. Use Browse."; return }
+    if ($scene.SelectedIndex -gt 0) {
+        try { $out.Text = (& $scenesScript -Use ([string]$scene.SelectedItem) | Out-String) } catch { $out.Text = "$_"; return }
+    }
     Save-Choices
     # A console of its own, so the layer's log stays readable and the window can close.
     $line = "& '$play'" + (($a.GetEnumerator() | ForEach-Object {

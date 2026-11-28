@@ -156,17 +156,41 @@ at a time and does not show where the time of a normal run goes.
 Windows 11 x64, a card with Direct3D 12, shader model 6.6 and mesh shaders, the pinned Rust
 toolchain (`rust-toolchain.toml`) and the MSVC build tools with a Windows SDK.
 
+On `coolfox-4gb` (the branch to play on a 4 GB card):
+
 ```powershell
-cargo build --profile diag -p victory --features diagnostics
+git checkout coolfox-4gb
+cargo build --release -p victory
 ```
+
+Then double-click `Launch-4GB.cmd` (a small window: the game's executable, a profile, texture and
+render scale, the sea's light, a saved scene to start from), or from a prompt:
 
 ```powershell
 scripts\play-4gb.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 ```
 
-The script sets the switches the figures above were measured with. The `diag` build is the default
-because the ray-tracing skip list is a diagnostics switch. The first run after a build translates
-every shader again and is slow for some minutes.
+The script sets the switches the figures above were measured with and prefers the release build,
+which is 9 to 16 % faster a frame here than the diagnostics one. `-Show` prints the switches and
+starts nothing.
+
+### The first run, and when it stops in the first cutscene
+
+The first run translates every shader and makes every pipeline as the title asks for them: it is
+slow and stutters for some minutes, and the cache it leaves makes later runs start as measured.
+
+- **The run ends by itself in the first cutscene or while loading.** The title ends itself when its
+  main loop has not ticked for 30 s, which a cold cache can reach. Since 28 November (pull request
+  #50) the release build keeps that watchdog off and the launcher asks for it (`VICTORY_POKE`):
+  update (`git pull`), build again, start again. The cache made so far is kept.
+- **With 16 GB of RAM or less** the system can run out of committed memory in the same place: a
+  fixed page file of 32 GB on the SSD, and the browser closed, is what other forks for small
+  machines recommend. This has not been measured here (the test machine has 24 GB).
+- If it still stops, the last 30 lines of the log (text, no screenshots of the game) in an issue
+  here are what tells the cases apart.
+
+On `main` the build is `cargo build --profile diag -p victory --features diagnostics`, because
+there the ray-tracing skip list is a diagnostics switch.
 
 Switches added or ported here (all off unless the script sets them):
 

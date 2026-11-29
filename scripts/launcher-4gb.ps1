@@ -12,14 +12,15 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
 $play = Join-Path $PSScriptRoot 'play-4gb.ps1'
 $memory = Join-Path $PSScriptRoot 'launcher-4gb.json'
-$saved = @{ Exe = ''; Quality = 'low'; Texture = '(profile)'; Render = '(profile)'; Water = $true; Far = $false; Extra = '' }
+$saved = @{ Exe = ''; Quality = 'low'; Texture = '(profile)'; Render = '(profile)'; Water = $true; Far = $false
+    NoDefrag = $false; JoinBarriers = $false; Sharpen = $false; Aniso4 = $false; Extra = '' }
 if (Test-Path $memory) {
     try { (Get-Content $memory -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $saved[$_.Name] = $_.Value } } catch {}
 }
 
 $form = New-Object System.Windows.Forms.Form
 $form.Text = 'VIctory on a 4 GB card'
-$form.ClientSize = New-Object System.Drawing.Size 560, 470
+$form.ClientSize = New-Object System.Drawing.Size 560, 544
 $form.FormBorderStyle = 'FixedDialog'; $form.MaximizeBox = $false; $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object System.Drawing.Font 'Segoe UI', 9
 
@@ -63,24 +64,42 @@ $form.Controls.Add($water)
 # The title's own level-of-detail settings, lowered (play-4gb.ps1 -LessFar): fewer draws a frame.
 $far = New-Object System.Windows.Forms.CheckBox
 $far.Text = 'Less detail far away (fewer draws)'; $far.Checked = [bool]$saved.Far
-$far.Location = New-Object System.Drawing.Point 150, 164; $far.AutoSize = $true
+$far.Location = New-Object System.Drawing.Point 150, 170; $far.AutoSize = $true
 $form.Controls.Add($far)
 
-Add-Label 'Extra switches' 198
+# The long defrag choice wraps in its fixed half of the window; the short ones size themselves.
+$noDefrag = New-Object System.Windows.Forms.CheckBox
+$noDefrag.Text = "Leave the decal heap's defrag out (faster; some decals black)"; $noDefrag.Checked = [bool]$saved.NoDefrag
+$noDefrag.Location = New-Object System.Drawing.Point 150, 196; $noDefrag.Size = New-Object System.Drawing.Size 194, 38
+$form.Controls.Add($noDefrag)
+$joinBarriers = New-Object System.Windows.Forms.CheckBox
+$joinBarriers.Text = 'Join barrier calls'; $joinBarriers.Checked = [bool]$saved.JoinBarriers
+$joinBarriers.Location = New-Object System.Drawing.Point 354, 196; $joinBarriers.AutoSize = $true
+$form.Controls.Add($joinBarriers)
+$sharpen = New-Object System.Windows.Forms.CheckBox
+$sharpen.Text = 'Sharpen the 3D picture'; $sharpen.Checked = [bool]$saved.Sharpen
+$sharpen.Location = New-Object System.Drawing.Point 150, 238; $sharpen.AutoSize = $true
+$form.Controls.Add($sharpen)
+$aniso4 = New-Object System.Windows.Forms.CheckBox
+$aniso4.Text = 'Anisotropic filtering at most 4x'; $aniso4.Checked = [bool]$saved.Aniso4
+$aniso4.Location = New-Object System.Drawing.Point 354, 238; $aniso4.AutoSize = $true
+$form.Controls.Add($aniso4)
+
+Add-Label 'Extra switches' 272
 $hint = New-Object System.Windows.Forms.Label
 $hint.Text = "NAME=value,`none a line.`nEmpty value:`nswitch off."
-$hint.Location = New-Object System.Drawing.Point 12, 222; $hint.Size = New-Object System.Drawing.Size 132, 72
+$hint.Location = New-Object System.Drawing.Point 12, 296; $hint.Size = New-Object System.Drawing.Size 132, 72
 $hint.ForeColor = [System.Drawing.SystemColors]::GrayText
 $form.Controls.Add($hint)
 $extra = New-Object System.Windows.Forms.TextBox
 $extra.Multiline = $true; $extra.ScrollBars = 'Vertical'; $extra.AcceptsReturn = $true
-$extra.Location = New-Object System.Drawing.Point 150, 198; $extra.Size = New-Object System.Drawing.Size 398, 90
+$extra.Location = New-Object System.Drawing.Point 150, 272; $extra.Size = New-Object System.Drawing.Size 398, 90
 $extra.Font = New-Object System.Drawing.Font 'Consolas', 9; $extra.Text = $saved.Extra
 $form.Controls.Add($extra)
 
 $out = New-Object System.Windows.Forms.TextBox
 $out.Multiline = $true; $out.ReadOnly = $true; $out.ScrollBars = 'Vertical'
-$out.Location = New-Object System.Drawing.Point 12, 300; $out.Size = New-Object System.Drawing.Size 536, 122
+$out.Location = New-Object System.Drawing.Point 12, 374; $out.Size = New-Object System.Drawing.Size 536, 122
 $out.Font = New-Object System.Drawing.Font 'Consolas', 9
 $form.Controls.Add($out)
 
@@ -91,6 +110,10 @@ function Get-Arguments([switch]$Show) {
     if ($render.SelectedItem -ne '(profile)') { $a.RenderScale = [string]$render.SelectedItem }
     if (-not $water.Checked) { $a.NoWaterLight = $true }
     if ($far.Checked) { $a.LessFar = $true }
+    if ($noDefrag.Checked) { $a.NoDefrag = $true }
+    if ($joinBarriers.Checked) { $a.JoinBarriers = $true }
+    if ($sharpen.Checked) { $a.Sharpen = $true }
+    if ($aniso4.Checked) { $a.Aniso4 = $true }
     $pairs = @($extra.Lines | ForEach-Object { $_.Trim() } | Where-Object { $_ })
     if ($pairs) { $a.More = $pairs }
     if ($Show) { $a.Show = $true }
@@ -98,12 +121,14 @@ function Get-Arguments([switch]$Show) {
 }
 function Save-Choices {
     @{ Exe = $exe.Text; Quality = [string]$quality.SelectedItem; Texture = [string]$texture.SelectedItem
-       Render = [string]$render.SelectedItem; Water = $water.Checked; Far = $far.Checked; Extra = $extra.Text } |
+       Render = [string]$render.SelectedItem; Water = $water.Checked; Far = $far.Checked
+       NoDefrag = $noDefrag.Checked; JoinBarriers = $joinBarriers.Checked; Sharpen = $sharpen.Checked
+       Aniso4 = $aniso4.Checked; Extra = $extra.Text } |
         ConvertTo-Json | Set-Content $memory -Encoding UTF8
 }
 
 $show = New-Object System.Windows.Forms.Button
-$show.Text = 'Show switches'; $show.Location = New-Object System.Drawing.Point 12, 432; $show.Width = 120
+$show.Text = 'Show switches'; $show.Location = New-Object System.Drawing.Point 12, 506; $show.Width = 120
 $show.Add_Click({
     $a = Get-Arguments -Show
     if (-not $a.Exe) { $a.Exe = 'game.exe' }
@@ -112,7 +137,7 @@ $show.Add_Click({
 $form.Controls.Add($show)
 
 $start = New-Object System.Windows.Forms.Button
-$start.Text = 'Start'; $start.Location = New-Object System.Drawing.Point 428, 432; $start.Width = 120
+$start.Text = 'Start'; $start.Location = New-Object System.Drawing.Point 428, 506; $start.Width = 120
 $start.Add_Click({
     $a = Get-Arguments
     if (-not (Test-Path $a.Exe)) { $out.Text = "No game executable at '$($a.Exe)'. Use Browse."; return }

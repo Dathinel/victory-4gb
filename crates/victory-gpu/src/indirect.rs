@@ -606,9 +606,9 @@ fn record_clamp_as(
     // nothing else but the budget, which the next clamp's first wait
     // orders. A wait for every shader write there made each of the about
     // 2,000 clamps a frame of in-place records (port 1) hold up all the
-    // work after it, not only its execution (`VICTORY_CLAMP_AFTER_WAIT=1`:
-    // the wait as before).
-    let skip_after = if waits && clamp_after_wait() { 0 } else { 1 };
+    // work after it, not only its execution. Kept unless `VICTORY_CLAMP_AFTER_WAIT=0`
+    // asks for it gone: not yet run in the game on this tree.
+    let skip_after = if clamp_after_wait() { skip } else { 1 };
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
@@ -629,10 +629,10 @@ fn record_clamp_as(
 
 /// Whether a clamp ends with a wait for every shader write as well as its
 /// scratch buffer's state change ([`record_clamp_as`];
-/// `VICTORY_CLAMP_AFTER_WAIT=1`).
+/// on unless `VICTORY_CLAMP_AFTER_WAIT=0`).
 fn clamp_after_wait() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_AFTER_WAIT").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_AFTER_WAIT").is_none_or(|v| v != "0"))
 }
 
 /// The batched clamp's pipeline ([`batch`]).

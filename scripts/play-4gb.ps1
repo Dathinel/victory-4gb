@@ -76,6 +76,9 @@ $set = [ordered]@{
     VICTORY_INDIRECT_WINDOW   = '1'
     VICTORY_INDIRECT_BATCH    = '2'
     VICTORY_NAN_SCRUB         = '1'
+    # Since the merge of upstream's main the programs that animate and draw hair strands are left out
+    # unless asked for; without this every character has cropped hair (reported on an RTX 2050, #52).
+    VICTORY_HAIR              = '1'
     # The title ends itself when its main loop has not ticked for 30 s, as while its first frames
     # wait for their pipelines on a cold cache; this keeps its watchdog starting over (build 1.0.2.1).
     VICTORY_POKE              = 'b99f876b74d4a77f@71b6330:1'

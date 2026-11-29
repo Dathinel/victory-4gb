@@ -25,6 +25,8 @@
   -Sharpen sharpens the 3D picture after upscaling.
   -Aniso4 caps anisotropic filtering at 4x.
   -NoSharedGuard turns the shared-memory pressure guard off.
+  -KeepEarly keeps the list of pipelines to start during loading (see below: with it the picture
+  comes out in bands of colour and without clouds on most warm starts).
 
 .EXAMPLE
   scripts\play-4gb.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
@@ -55,6 +57,8 @@ param(
     [switch]$Aniso4,
     # Turns the shared-memory pressure guard off.
     [switch]$NoSharedGuard,
+    # Keeps early-pipelines.txt (removed before each start otherwise).
+    [switch]$KeepEarly,
     # The layer's executable; target\release\victory.exe of this checkout if not given, else
     # target\diag\victory.exe. The release build has no diagnostics counters in it and is the
     # faster of the two here.
@@ -147,5 +151,14 @@ if ($Show) {
 }
 if (-not (Test-Path $Victory)) { throw "no ${Victory}: build it first (cargo build --release -p victory)" }
 if (-not (Test-Path $Exe)) { throw "no $Exe" }
+# The list of pipelines to start during loading is removed before each start: with it 6 of 7 warm
+# starts on the RTX 3050 Laptop came out in bands of colour and without clouds, and 2 of 2 without it
+# were clean (cool_fox issue 59). The pipelines still come from the host's library, in about 20 s
+# after the world loads; the list is written again during play.
+# shortcut: looks in VICTORY_CACHE_DIR or %LOCALAPPDATA%ictory\cache only, not a cache_dir set in the config file; drop this when the early start is fixed in the layer.
+if (-not $KeepEarly) {
+    $cache = if ($set.VICTORY_CACHE_DIR) { $set.VICTORY_CACHE_DIR } elseif ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'victory\cache' }
+    Remove-Item (Join-Path $cache 'pipelines\early-pipelines.txt') -ErrorAction SilentlyContinue
+}
 $set.GetEnumerator() | ForEach-Object { Set-Item "env:$($_.Key)" $_.Value }
 & $Victory run $Exe --console series-s --execute

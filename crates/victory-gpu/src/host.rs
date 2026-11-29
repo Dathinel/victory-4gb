@@ -7798,6 +7798,10 @@ fn wide_refresh_enabled(setting: Option<&str>, logical_cpus: Option<usize>) -> b
     }
 }
 
+fn refresh_batch() -> bool {
+    crate::watch::refresh_batch()
+}
+
 #[cfg(test)]
 mod wide_refresh_tests {
     use super::wide_refresh_enabled;
@@ -8192,12 +8196,46 @@ impl Batch {
         let _flush = crate::timeline::span("refreshes of copies");
         let started = std::time::Instant::now();
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
-        // Those known to copy nothing are said so here, unless they are very
-        // many: then beside the others.
+        // Those known to copy nothing are left out before the write watch is
+        // asked ahead, so their ranges are not asked about. A few are looked at
+        // here; very many on all threads. With the batch switch off the very
+        // many are looked at beside the others after the asking, as before.
         const FEW: usize = 256;
         let mut spans = spans;
+        let batch = refresh_batch();
         let many = spans.len() > FEW;
-        if !many {
+        if batch {
+            let all = spans.len();
+            if all <= FEW {
+                let journal = crate::watch::read_journal();
+                spans.retain(|(shadow, from, to)| !shadow.nothing_new_with(&journal, *from, *to - *from));
+            } else {
+                use std::sync::atomic::AtomicBool;
+                let shared = std::sync::Arc::new(std::mem::take(&mut spans));
+                let nothing: std::sync::Arc<Vec<AtomicBool>> = std::sync::Arc::new((0..all).map(|_| AtomicBool::new(false)).collect());
+                {
+                    let (shared, nothing) = (shared.clone(), nothing.clone());
+                    crate::shadow::wide_chunks(all, 64, move |range| {
+                        let journal = crate::watch::read_journal();
+                        for i in range {
+                            let (shadow, from, to) = &shared[i];
+                            if shadow.nothing_new_with(&journal, *from, *to - *from) {
+                                nothing[i].store(true, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+                spans = std::sync::Arc::try_unwrap(shared).unwrap_or_else(|s| (*s).clone());
+                let mut at = 0;
+                spans.retain(|_| {
+                    let keep = !nothing[at].load(Ordering::Relaxed);
+                    at += 1;
+                    keep
+                });
+            }
+            #[cfg(feature = "diagnostics")]
+            FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
+        } else if !many {
             #[cfg(feature = "diagnostics")]
             let all = spans.len();
             spans.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
@@ -8218,7 +8256,7 @@ impl Batch {
                 return;
             };
             let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
+            if !batch && many && shadow.nothing_new(*from, *to - *from) {
                 #[cfg(feature = "diagnostics")]
                 FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                 return;
@@ -8358,7 +8396,12 @@ impl Batch {
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            if refresh_batch() {
+                let journal = crate::watch::read_journal();
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_with(&journal, *from, *to - *from));
+            } else {
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new(*from, *to - *from));
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
@@ -8388,15 +8431,60 @@ impl Batch {
             if light {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                if refresh_batch() {
+                    // Claim chunks of copies per atomic increment, hold one shared
+                    // journal read guard across each chunk's `nothing_new` checks,
+                    // drop the guard before any `update` (which may write the
+                    // journal), and flush the skipped count once per chunk.
+                    const CHUNK: usize = 32;
+                    let check_noop = refreshes.len() > FEW;
+                    crate::shadow::wide_chunks(refreshes.len(), CHUNK, move |range| {
+                        if !check_noop {
+                            for i in range {
+                                let (shadow, from, to) = &refreshes[i];
+                                Self::update(shadow, *from, *to);
+                            }
+                            return;
+                        }
+                        let mut dirty = [0usize; CHUNK];
+                        let mut dirty_n = 0usize;
                         #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    Self::update(shadow, *from, *to);
-                });
+                        let mut skipped = 0u64;
+                        {
+                            let journal = crate::watch::read_journal();
+                            for i in range {
+                                let (shadow, from, to) = &refreshes[i];
+                                let noop = shadow.nothing_new_with(&journal, *from, *to - *from);
+                                #[cfg(feature = "diagnostics")]
+                                if noop {
+                                    skipped += 1;
+                                }
+                                if !noop {
+                                    dirty[dirty_n] = i;
+                                    dirty_n += 1;
+                                }
+                            }
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        if skipped > 0 {
+                            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                        }
+                        for &i in &dirty[..dirty_n] {
+                            let (shadow, from, to) = &refreshes[i];
+                            Self::update(shadow, *from, *to);
+                        }
+                    });
+                } else {
+                    crate::shadow::wide_each(refreshes.len(), move |i| {
+                        let (shadow, from, to) = &refreshes[i];
+                        if refreshes.len() > FEW && shadow.nothing_new(*from, *to - *from) {
+                            #[cfg(feature = "diagnostics")]
+                            FLUSHES[2].fetch_add(1, Ordering::Relaxed);
+                            return;
+                        }
+                        Self::update(shadow, *from, *to);
+                    });
+                }
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
                     .refreshes

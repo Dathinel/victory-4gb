@@ -78,7 +78,28 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+///
+/// A queue to each thread that retires, of [`RETIRED_QUEUES`] taken in turn
+/// ([`retired`]), each in the order its thread retired. One queue under one
+/// lock was what the threads that record the title's lists waited for: eight
+/// of them let go of some 20,000 slots' resources a frame, each a push of a
+/// few nanoseconds, but a thread that finds the lock taken sleeps and is
+/// woken 50 microseconds later or more. 3.3 of the 22 ms a frame each of
+/// them was at work, and 0.7 ms of the submitting thread's frame (a profile
+/// of the prologue's cell, RTX 3090 Ti, Ryzen 9 9950X3D, Series S profile).
+static RETIRED: [Mutex<std::collections::VecDeque<(u64, Retired)>>; RETIRED_QUEUES] =
+    [const { Mutex::new(std::collections::VecDeque::new()) }; RETIRED_QUEUES];
+const RETIRED_QUEUES: usize = 32;
+
+/// This thread's queue of [`RETIRED`].
+fn retired() -> &'static Mutex<std::collections::VecDeque<(u64, Retired)>> {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static MINE: usize = NEXT.fetch_add(1, Ordering::Relaxed) % RETIRED_QUEUES;
+    }
+    // (A thread that is ending has none any more: the first.)
+    &RETIRED[MINE.try_with(|mine| *mine).unwrap_or(0)]
+}
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -500,6 +521,9 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+        if crate::residency::shared_pressure_on() && crate::residency::critical_commit() {
+            bury(FINISHED.load(Ordering::Acquire));
+        }
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -526,7 +550,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
+    retired()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .push_back((started, Retired::Any(Box::new(object))));
@@ -542,7 +566,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    retired().lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -559,19 +583,43 @@ pub(crate) fn bury_lag() -> u64 {
     })
 }
 
+/// Emergency WDDM SHARED / commit reclaim when an allocation or command list
+/// hits `E_OUTOFMEMORY`, throttled so concurrent callers don't spin.
+fn emergency_reclaim() {
+    if !crate::residency::shared_pressure_on() {
+        return;
+    }
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = coarse_ms();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now < last + 250
+        || LAST_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    bury(FINISHED.load(Ordering::Acquire));
+    trim_spare_chunks();
+    crate::pool::room(host().and_then(|h| h.video_memory()));
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+/// numbers of a queue come in order, but for a submission begun between a
+/// thread's two looks ([`retire`]): what follows such a one is dropped a
+/// little later than it could be.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+    let lag = if crate::residency::shared_pressure_on() && crate::residency::critical_commit() { 0 } else { bury_lag() };
+    let finished = finished.saturating_sub(lag);
+    let mut done: Vec<(u64, Retired)> = Vec::new();
+    for queue in &RETIRED {
+        let mut retired = queue.lock().unwrap_or_else(|e| e.into_inner());
         let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
+        if n != 0 {
+            done.extend(retired.drain(..n));
         }
-        retired.drain(..n).collect()
-    };
+    }
+    // (Dropped with no queue's lock held: a release each.)
     drop(done);
 }
 
@@ -1349,7 +1397,7 @@ const BATCHES: u32 = 8;
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
-    pub(crate) list: ID3D12GraphicsCommandList,
+    pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -4518,6 +4566,7 @@ pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
 mod panel;
 mod place;
+pub(crate) mod rec;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 #[cfg(feature = "diagnostics")]
@@ -4681,12 +4730,9 @@ pub(crate) fn walls_trace() -> bool {
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
     // Textures shaders wrote that the title reads on the CPU
-    // ([`crate::texback`]). The list has run, so each landing is its buffer's last use.
-    let texture_backs = {
-        let mut deferred = list.deferred();
-        std::mem::take(&mut deferred.texture_backs)
-    };
-    for back in texture_backs {
+    // ([`crate::texback`]). Their buffers stay with the list until it is reset: a closed
+    // list can run again, and the pool must not hand its buffer to another list before.
+    for back in &list.deferred().texture_backs {
         crate::texback::land(back);
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
@@ -4944,7 +4990,7 @@ impl Host {
             }
             Ok(HostList {
                 allocator,
-                list,
+                list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -7688,7 +7734,7 @@ impl HostList {
         };
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
-        let recorded = unsafe {
+        let record_prelude = || unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !to_copy.is_empty() {
@@ -7703,6 +7749,16 @@ impl HostList {
                 list.Close()
             })
         };
+        let mut recorded = record_prelude();
+        if crate::residency::shared_pressure_on()
+            && let Err(ref e) = recorded
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            crate::residency::allocation_error(e);
+            emergency_reclaim();
+            crate::shadow::let_go_idle();
+            recorded = record_prelude();
+        }
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
@@ -9286,26 +9342,24 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[2].fetch_add((all - spans.len()) as u64, Ordering::Relaxed);
         }
-        let ahead = spans.len() > 1;
+        let ahead = spans.len() > 1 && !crate::watch::journal_kept();
         if ahead {
             let ranges: Vec<(usize, usize)> = spans.iter().filter(|r| r.0.asked_ahead()).map(|r| (r.1, r.2)).collect();
             crate::watch::ask_ahead(&ranges);
         }
         #[cfg(feature = "diagnostics")]
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        let chunk_len = crate::shadow::wide_chunk(spans.len());
+        let span_chunks = spans.len().div_ceil(chunk_len);
+        crate::shadow::wide_each(due.len() + span_chunks, move |i| {
             // The textures first: they are the longer pieces.
-            let Some(i) = i.checked_sub(due.len()) else {
+            let Some(chunk) = i.checked_sub(due.len()) else {
                 due[i].refresh();
                 return;
             };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                #[cfg(feature = "diagnostics")]
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            Self::update(shadow, *from, *to);
+            let start = chunk * chunk_len;
+            let end = (start + chunk_len).min(spans.len());
+            Self::refresh_span_chunk(&spans[start..end], many);
         });
         if ahead {
             crate::watch::ask_ahead_done();
@@ -9429,6 +9483,28 @@ impl Batch {
         }
     }
 
+    fn refresh_span_chunk(
+        items: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize)],
+        skip_unchanged: bool,
+    ) {
+        #[cfg(feature = "diagnostics")]
+        let mut skipped = 0u64;
+        for (shadow, from, to) in items {
+            if skip_unchanged && shadow.nothing_new(*from, *to - *from) {
+                #[cfg(feature = "diagnostics")]
+                {
+                    skipped += 1;
+                }
+                continue;
+            }
+            Self::update(shadow, *from, *to);
+        }
+        #[cfg(feature = "diagnostics")]
+        if skipped != 0 {
+            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+        }
+    }
+
     fn flush_all(&mut self) {
         // Most of a flush's copies are as they were: they are told so here,
         // from what the submission's asking found, before anything is asked
@@ -9449,7 +9525,7 @@ impl Batch {
         }
         // One write-watch asking for the copies that lie close together,
         // not one per copy.
-        let ahead = self.refreshes.len() > 1;
+        let ahead = self.refreshes.len() > 1 && !crate::watch::journal_kept();
         if ahead {
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
@@ -9470,16 +9546,14 @@ impl Batch {
             #[cfg(feature = "diagnostics")]
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
-                // A number to a free thread, not a job to each copy.
+                // A chunk to a free thread, not an atomic claim per copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
-                crate::shadow::wide_each(refreshes.len(), move |i| {
-                    let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
-                        #[cfg(feature = "diagnostics")]
-                        FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                        return;
-                    }
-                    Self::update(shadow, *from, *to);
+                let chunk_len = crate::shadow::wide_chunk(refreshes.len());
+                let skip_check = refreshes.len() > FEW || beside;
+                crate::shadow::wide_each(refreshes.len().div_ceil(chunk_len), move |chunk| {
+                    let start = chunk * chunk_len;
+                    let end = (start + chunk_len).min(refreshes.len());
+                    Self::refresh_span_chunk(&refreshes[start..end], skip_check);
                 });
             } else {
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = self
@@ -9924,6 +9998,9 @@ impl Host {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
                 crate::residency::allocation_error(&e);
+                if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                    emergency_reclaim();
+                }
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
             }
@@ -10041,6 +10118,7 @@ impl Meter {
         late_line(frames);
         crate::queue::behind_line(frames);
         card_clock_line(frames, ms);
+        rec::line(frames);
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
@@ -10676,8 +10754,36 @@ impl Host {
     }
 }
 
+/// The property our hook of the title's window procedure puts on the
+/// windows the title makes (`TITLE_PROC` in `victory_hle::modules::lifecycle`).
+const TITLE_HOOK: PCWSTR = w!("victory.wndproc");
+
+/// A visible top-level window of this process, as [`title_window`] finds it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Candidate {
+    hwnd: usize,
+    /// Carries [`TITLE_HOOK`]: a window the title made.
+    hooked: bool,
+    /// Its client area is not empty.
+    sized: bool,
+}
+
+/// Which of `candidates` (in z-order, topmost first) is the title's: the
+/// one our hook marked, else the first with a client area. Pure, for testing.
+fn pick_title_window(candidates: &[Candidate]) -> Option<usize> {
+    candidates
+        .iter()
+        .find(|c| c.hooked)
+        .or_else(|| candidates.iter().find(|c| c.sized))
+        .map(|c| c.hwnd)
+}
+
 /// A visible top-level window of this process: the one the title made, if
-/// it made one.
+/// it made one. Not simply the first visible one: started under a
+/// pseudoconsole (from Windows Terminal, or by a process that has one), this
+/// process also owns a visible `PseudoConsoleWindow` of 0x0 pixels. When
+/// that one was above the title's window in z-order, the swap chain was made
+/// for it, and the title's window stayed white with no frame ever shown.
 fn title_window() -> Option<HWND> {
     extern "system" fn visit(hwnd: HWND, found: LPARAM) -> windows::core::BOOL {
         let mut process = 0;
@@ -10687,16 +10793,59 @@ fn title_window() -> Option<HWND> {
             if process == windows::Win32::System::Threading::GetCurrentProcessId()
                 && IsWindowVisible(hwnd).as_bool()
             {
-                *(found.0 as *mut Option<HWND>) = Some(hwnd);
-                return false.into();
+                let mut area = RECT::default();
+                let sized = GetClientRect(hwnd, &mut area).is_ok() && area.right > area.left && area.bottom > area.top;
+                let hooked = !GetPropW(hwnd, TITLE_HOOK).0.is_null();
+                (*(found.0 as *mut Vec<Candidate>)).push(Candidate { hwnd: hwnd.0 as usize, hooked, sized });
             }
         }
         true.into()
     }
-    let mut found: Option<HWND> = None;
-    // SAFETY: the callback only writes `found`, which outlives the call.
+    let mut found: Vec<Candidate> = Vec::new();
+    // SAFETY: the callback only adds to `found`, which outlives the call.
     let _ = unsafe { EnumWindows(Some(visit), LPARAM(&raw mut found as isize)) };
-    found
+    let picked = pick_title_window(&found);
+    if !found.iter().any(|c| c.hooked) {
+        tracing::info!(
+            windows = found.len(),
+            "no window of the title's among ours: presenting to the first with a client area, if any"
+        );
+    }
+    picked.map(|hwnd| HWND(hwnd as *mut _))
+}
+
+#[cfg(test)]
+mod title_window_tests {
+    use super::{Candidate, pick_title_window};
+
+    fn window(hwnd: usize, hooked: bool, sized: bool) -> Candidate {
+        Candidate { hwnd, hooked, sized }
+    }
+
+    /// A pseudoconsole's 0x0 window above the title's in z-order.
+    #[test]
+    fn the_titles_window_wins_over_a_pseudo_console_above_it() {
+        let found = [window(1, false, false), window(2, true, true)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn the_titles_window_counts_even_while_its_client_area_is_empty() {
+        let found = [window(1, false, true), window(2, true, false)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn without_one_of_the_titles_the_first_with_a_client_area() {
+        let found = [window(1, false, false), window(2, false, true), window(3, false, true)];
+        assert_eq!(pick_title_window(&found), Some(2));
+    }
+
+    #[test]
+    fn a_pseudo_console_alone_is_no_window_to_present_to() {
+        assert_eq!(pick_title_window(&[window(1, false, false)]), None);
+        assert_eq!(pick_title_window(&[]), None);
+    }
 }
 
 /// `state` without the bits the host texture's flags forbid: the console
@@ -10864,6 +11013,12 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                if crate::residency::shared_pressure_on() {
+                    crate::residency::allocation_error(&e);
+                    if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                        emergency_reclaim();
+                    }
+                }
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }

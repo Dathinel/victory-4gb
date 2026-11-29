@@ -214,8 +214,7 @@ pub(crate) fn record(list: &ID3D12GraphicsCommandList, target: Target) -> Option
 }
 
 /// Once the list has run, tile its texels back into the same title allocation.
-/// Taking `back` returns its buffer once read: the card is done with it then.
-pub(crate) fn land(back: Back) {
+pub(crate) fn land(back: &Back) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     let _mapping = crate::watch::title_memory_reading();

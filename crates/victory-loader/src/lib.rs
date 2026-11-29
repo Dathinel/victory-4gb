@@ -25,6 +25,7 @@
 mod console_insn;
 #[cfg(windows)]
 mod crash;
+pub mod engine;
 #[cfg(windows)]
 pub mod frame_rate;
 pub mod patched;

@@ -471,10 +471,53 @@ pub(crate) fn early(p: &Arc<Pending>) {
     if p.left_out.is_some() {
         return;
     }
-    if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
+    if !p.shaders.is_empty() && (p.scene_input || (early_list() && super::library::wanted_early(&p.key))) {
+        if early_not(&p.key, p.shaders.iter().map(|s| s.hash.as_str()), early_not_list()) {
+            tracing::info!(key = %p.key, shaders = %hashes(p), "a pipeline not started early (VICTORY_EARLY_NOT)");
+            return;
+        }
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
+}
+
+/// `VICTORY_EARLY_NOT=<pipeline key or shader hash>[,..]`: pipelines that are
+/// not started at creation though an earlier run drew with them; they are
+/// made at their first draw or dispatch, as on a cold start. For finding
+/// the pass that goes wrong when it is ready during loading (cool_fox
+/// issue 59: bands of colour and no clouds on warm starts).
+fn early_not_list() -> &'static [String] {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("VICTORY_EARLY_NOT")
+            .map(|v| v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    })
+}
+
+fn early_not<'a>(key: &str, mut hashes: impl Iterator<Item = &'a str>, list: &[String]) -> bool {
+    !list.is_empty() && (list.iter().any(|l| l == key) || hashes.any(|h| list.iter().any(|l| l == h)))
+}
+
+/// Whether the pipelines earlier runs drew with are started when the title
+/// creates them (`VICTORY_EARLY_LIST=1`, or `VICTORY_EARLY_ALL=1`), not at
+/// their first draw or dispatch. Off by default: with them ready during
+/// loading, a warm start drew the sky banded, without clouds or with clouds
+/// in blocks on nearly every run, and with the list left out it was clean
+/// with everything else warm, the library included (RTX 3050 Laptop and
+/// RTX 3050 Ti Laptop, #59). It does not come down to one pipeline, so some
+/// pass runs before what it reads is written when its pipeline is there at
+/// once. The cost is some 20 s of slow frames while the library hands the
+/// pipelines out after the world loads. The list is still kept.
+fn early_list() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = ["VICTORY_EARLY_LIST", "VICTORY_EARLY_ALL"].iter().any(|v| std::env::var_os(v).is_some_and(|v| v == "1"));
+        if !on {
+            tracing::info!("pipelines of earlier runs are made at their first use (VICTORY_EARLY_LIST=1: when the title creates them)");
+        }
+        on
+    })
 }
 
 /// Whether the frame's budget is one for all threads together: a thread
@@ -1233,6 +1276,15 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn early_not_matches_a_key_or_a_shader_hash() {
+        let list = ["aaaa".to_owned(), "1111".to_owned()];
+        assert!(early_not("aaaa", ["2222"].into_iter(), &list));
+        assert!(early_not("bbbb", ["2222", "1111"].into_iter(), &list));
+        assert!(!early_not("bbbb", ["2222"].into_iter(), &list));
+        assert!(!early_not("aaaa", ["1111"].into_iter(), &[]));
     }
 
     #[test]

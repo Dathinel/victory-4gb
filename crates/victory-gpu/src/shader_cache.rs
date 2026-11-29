@@ -81,6 +81,12 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_BOUNDS",
             // The tiled water volumetrics' tile slots, one a lane or as shipped.
             "VICTORY_WATER_TILE_SLOTS",
+            // The group's first thread sets shared memory up whether its lane runs or not.
+            "VICTORY_LDS_FIRST_INIT",
+            // The per-lane branches of a program's loops, taken by each host wave together.
+            "VICTORY_LOOPS_WAVE",
+            // An exchange of paired host waves meets once, on its meet site's own dwords.
+            "VICTORY_PAIR_SLOTS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

@@ -785,6 +785,12 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
 const AHEAD_GAP: usize = (8 << 20) / PAGE;
 /// The most one asking covers (its answer needs 8 bytes per 4 KiB page).
 const AHEAD_MAX: usize = (1 << 30) / PAGE;
+
+/// Whether the submission's single asking currently stands.
+pub(crate) fn journal_kept() -> bool {
+    journal().kept
+}
+
 /// Asks the kernel about many ranges `(start, end)` at once, before the
 /// [`writes`] of each: ranges close together are one asking, and `writes`
 /// then answers from the journal until [`ask_ahead_done`]. The world's
@@ -797,6 +803,11 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
 
 /// [`ask_ahead`]; `held`: the caller holds everything ([`Asking::hold_all`]).
 fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
+    // The submission's one asking stands ([`ask_once`]): what it does not
+    // hold is left to `writes`.
+    if journal().kept {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -808,11 +819,6 @@ fn ask_ahead_held(ranges: &[(usize, usize)], held: bool) {
         return;
     }
     pieces.sort_unstable();
-    // The submission's one asking stands ([`ask_once`]): what it does not
-    // hold is left to `writes`.
-    if journal().kept {
-        return;
-    }
     let _all = (!held).then(Asking::hold_all);
     let (mut asked, mut written) = (Vec::new(), Vec::new());
     let mut runs = Vec::new();
@@ -4023,11 +4029,58 @@ fn not_rearmed(at: Option<usize>) {
     }
 }
 
+/// The protection of the one page `at` lies in, where the system has that
+/// page in memory (`None`: it has not, or would not say).
+///
+/// `VirtualQuery` answers for the whole run of pages around an address that
+/// are alike, and walks to the end of it to say how long it is: for a view of
+/// hundreds of megabytes whose blocks are all read-only, hundreds of
+/// microseconds with the address space held against every change of
+/// protection. A write fault of the title's on a block that another of its
+/// threads is opening asked so ([`writable`]): 91 such questions a frame of
+/// 245 microseconds each, 22 ms a frame of the title's threads' time, and the
+/// openings themselves (a change of protection each) 235 microseconds behind
+/// them; 3.2 ms of every frame's chain (a timeline of the prologue's cell at
+/// 38 frames a second, RTX 3090 Ti, Ryzen 9 9950X3D). This asks about one
+/// page and walks nothing. `VICTORY_PAGE_ASK=0`: the region, as before.
+fn page_protection(at: usize) -> Option<u32> {
+    use windows_sys::Win32::System::ProcessStatus::{K32QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if !crate::toggled!("VICTORY_PAGE_ASK") {
+        return None;
+    }
+    // SAFETY: plain data, the address asked about in it.
+    let mut info: PSAPI_WORKING_SET_EX_INFORMATION = unsafe { std::mem::zeroed() };
+    info.VirtualAddress = at as *mut _;
+    // SAFETY: our own process; an array of one record of that size.
+    let ok = unsafe { K32QueryWorkingSetEx(GetCurrentProcess(), std::ptr::from_mut(&mut info).cast(), size_of_val(&info) as u32) } != 0;
+    // SAFETY: every form of the answer is these bits.
+    let flags = unsafe { info.VirtualAttributes.Flags };
+    // Bit 0: the page is in memory; bits 4 to 14: its protection then.
+    (ok && flags & 1 != 0).then_some(((flags >> 4) & 0x7ff) as u32)
+}
+
+/// The system answers for the page an address lies in, not only for a page's first byte: a
+/// write fault's address is any byte of the page.
+#[cfg(test)]
+#[test]
+fn page_protection_answers_for_an_address_inside_a_page() {
+    let bytes = vec![7u8; 3 * 4096];
+    let inside = bytes.as_ptr() as usize + 4096 + 0x128;
+    assert_ne!(inside % 4096, 0);
+    // (touched above, so in memory) read-write is protection 4
+    assert_eq!(page_protection(inside), Some(4));
+    assert!(writable(inside));
+}
+
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_READWRITE, VirtualQuery,
     };
+    if let Some(protection) = page_protection(at) {
+        return protection == PAGE_READWRITE;
+    }
     // SAFETY: plain data filled in by the query.
     let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: a valid out pointer of the right size.

@@ -13,6 +13,7 @@ use crate::host::Host;
 // The root signature is made by `root_signature`, not taken from the shader:
 // under Wine `D3DCompile` is vkd3d-shader's, which embeds no `[RootSignature]`.
 const SOURCE: &str = r#"
+cbuffer Tone : register(b0) { float sharpen; };
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> over : register(t1);
 SamplerState smooth_ : register(s0);
@@ -25,10 +26,49 @@ V vs(uint id : SV_VertexID) {
 }
 float4 ps(V v) : SV_Target {
     float4 s = scene.SampleLevel(smooth_, v.uv, 0);
+    if (sharpen > 0.0) {
+        uint sw, sh;
+        scene.GetDimensions(sw, sh);
+        if (sw > 1 && sh > 1) {
+            float2 px = float2(1.0 / sw, 1.0 / sh);
+            float3 n = scene.SampleLevel(smooth_, v.uv + float2(0.0, -px.y), 0).rgb;
+            float3 so = scene.SampleLevel(smooth_, v.uv + float2(0.0, px.y), 0).rgb;
+            float3 e = scene.SampleLevel(smooth_, v.uv + float2(px.x, 0.0), 0).rgb;
+            float3 w = scene.SampleLevel(smooth_, v.uv + float2(-px.x, 0.0), 0).rgb;
+            float3 c = s.rgb;
+            float3 mn = min(c, min(min(n, so), min(e, w)));
+            float3 mx = max(c, max(max(n, so), max(e, w)));
+            float3 amp = sqrt(saturate(min(mn, 1.0 - mx) / max(mx, 1e-4)));
+            float3 weight = amp * (-sharpen * 0.2);
+            s.rgb = saturate((c + (n + so + e + w) * weight) / (1.0 + 4.0 * weight));
+        }
+    }
     float4 o = over.SampleLevel(smooth_, v.uv, 0);
     return float4(saturate(o.rgb + s.rgb * (1 - saturate(o.a))), 1);
 }
 "#;
+
+/// Optional 5-tap Contrast Adaptive Sharpening on the 3D scene plane only
+/// (`VICTORY_SHARPEN=0.0..=1.0`, default `0.0`). Never touches the UI/menu
+/// overlay plane (`over`), so text and loading screens stay pure native.
+fn parse_sharpen(val: &str) -> f32 {
+    val.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map_or(0.0, |v| v.clamp(0.0, 1.0))
+}
+
+fn sharpen() -> f32 {
+    static SHARP: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *SHARP.get_or_init(|| {
+        let s = parse_sharpen(&std::env::var("VICTORY_SHARPEN").unwrap_or_default());
+        if s > 0.0 {
+            tracing::warn!(sharpen = s, "scene CAS sharpening active in display composer (VICTORY_SHARPEN)");
+        }
+        s
+    })
+}
 
 pub(crate) struct Composer {
     root: ID3D12RootSignature,
@@ -71,9 +111,9 @@ fn compile(entry: PCSTR, target: PCSTR) -> windows::core::Result<ID3DBlob> {
     code.ok_or_else(windows::core::Error::empty)
 }
 
-/// The composer's root signature: the two planes as a table of two SRVs at
-/// t0 for the pixel shader, and a linear, clamping sampler at s0 (what the
-/// root signature string it replaces gave, with that string's defaults).
+/// The composer's root signature: the sharpening constant at b0, then the
+/// two planes as a table of two SRVs at t0 for the pixel shader, and a
+/// linear, clamping sampler at s0.
 fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     let range = D3D12_DESCRIPTOR_RANGE1 {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
@@ -83,13 +123,21 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
         Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE,
         OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
     };
-    let param = D3D12_ROOT_PARAMETER1 {
+    let constants = D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 1 },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+    };
+    let table = D3D12_ROOT_PARAMETER1 {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
         Anonymous: D3D12_ROOT_PARAMETER1_0 {
             DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: &range },
         },
         ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
     };
+    let params = [constants, table];
     let sampler = D3D12_STATIC_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -109,8 +157,8 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
             Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
-                NumParameters: 1,
-                pParameters: &param,
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
                 NumStaticSamplers: 1,
                 pStaticSamplers: &sampler,
                 Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
@@ -119,7 +167,7 @@ fn root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSign
     };
     let mut blob: Option<ID3DBlob> = None;
     let mut error: Option<ID3DBlob> = None;
-    // SAFETY: `desc` points at the live `param`, `range` and `sampler`; the
+    // SAFETY: `desc` points at the live `params`, `range` and `sampler`; the
     // blobs are read in full before they are released.
     unsafe {
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -236,7 +284,9 @@ impl Composer {
             list.SetDescriptorHeaps(&[Some(views.clone())]);
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(&self.pso);
-            list.SetGraphicsRootDescriptorTable(0, gpu);
+            let sharp = sharpen().to_bits();
+            list.SetGraphicsRoot32BitConstants(0, 1, (&raw const sharp).cast(), 0);
+            list.SetGraphicsRootDescriptorTable(1, gpu);
             list.IASetPrimitiveTopology(
                 windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
             );

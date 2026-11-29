@@ -1077,6 +1077,44 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The 16 hex digits of the container being translated on this thread ([`with_program`]).
+    static PROGRAM: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Runs `f` (a translation) with `hash` (16 hex digits of the container's BLAKE3) as the program
+/// being translated, for the settings that name programs ([`long_loops`]).
+pub fn with_program<T>(hash: &str, f: impl FnOnce() -> T) -> T {
+    PROGRAM.with(|p| hash.clone_into(&mut p.borrow_mut()));
+    let out = f();
+    PROGRAM.with(|p| p.borrow_mut().clear());
+    out
+}
+
+/// The pixel programs whose loops may run 4,096 iterations and not the 128 a pixel loop is cut
+/// at ([`Lower::count_iteration`]): `VICTORY_LONG_LOOPS` (a list of the 16 hex digits run logs
+/// name programs by; `0`: none), unset the title's three that fill the environment BRDF table
+/// (`PS_IntegrateEnvBRDF`, its `_Beckmann` and its `_ThinFilm`: `a467d848ace5810d`,
+/// `8992ac65c3b6b5eb`, `f9b6e2728e0628b0`). Each runs three loops of 1,024 samples a pixel over
+/// a small table, once; cut at 128 the table was never written and the indirect light came out
+/// at half to two thirds of the console's. Named programs only: the cap is there because loops
+/// that read counts the host has not got yet ran to it in every lane and lost the card. Part of
+/// the translation: the shader cache keys on the switch.
+const LONG_LOOP_PROGRAMS: [&str; 3] = ["a467d848ace5810d", "8992ac65c3b6b5eb", "f9b6e2728e0628b0"];
+
+fn long_loops() -> bool {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let list = LIST.get_or_init(|| match std::env::var("VICTORY_LONG_LOOPS") {
+        Err(_) => LONG_LOOP_PROGRAMS.iter().map(|h| (*h).to_owned()).collect(),
+        Ok(v) => v
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty() && h != "0")
+            .collect(),
+    });
+    !list.is_empty() && PROGRAM.with(|p| {
+        let p = p.borrow();
+        !p.is_empty() && list.iter().any(|h| p.starts_with(h.as_str()))
+    })
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -12816,6 +12854,8 @@ impl<'a> Lower<'a> {
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
         let limit = match super::loop_limit() {
+            // (the environment BRDF table's programs: [`long_loops`])
+            LOOP_LIMIT if self.s.pixel && long_loops() => 1 << 12,
             LOOP_LIMIT if self.s.pixel => 1 << 7,
             LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
             LOOP_LIMIT => 1 << 12,

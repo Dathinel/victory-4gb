@@ -35,6 +35,9 @@ param(
     [int]$TextureBudgetMB,
     # Leaves the water's transmission programs untranslated, as before (dark sea, about 3 % less frame).
     [switch]$NoWaterLight,
+    # Keeps pipelines\early-pipelines.txt of the cache folder (removed before each start otherwise:
+    # with it the second and later runs come out in bands of colour and without clouds).
+    [switch]$KeepEarly,
     # The layer's executable; target\release\victory.exe of this checkout if not given, else
     # target\diag\victory.exe. The release build has no diagnostics counters in it and is the
     # faster of the two here.
@@ -115,5 +118,14 @@ if ($Show) {
 }
 if (-not (Test-Path $Victory)) { throw "no ${Victory}: build it first (cargo build --release -p victory)" }
 if (-not (Test-Path $Exe)) { throw "no $Exe" }
+# The list of pipelines to start during loading is removed before each start. With it, runs on a
+# warm cache came out in bands of colour, without clouds and with posterised skin on the RTX 3050
+# Laptop (2 of 2 on this branch, 6 of 7 on the merged tree); without it 2 of 2 were clean. The
+# pipelines still come from the host's library; the list is written again during play.
+# shortcut: looks in VICTORY_CACHE_DIR or %LOCALAPPDATA%\victory\cache only, not a cache_dir set in the config file; drop this when the early start is fixed in the layer.
+if (-not $KeepEarly) {
+    $cache = if ($set.VICTORY_CACHE_DIR) { $set.VICTORY_CACHE_DIR } elseif ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'victory\cache' }
+    Remove-Item (Join-Path $cache 'pipelines\early-pipelines.txt') -ErrorAction SilentlyContinue
+}
 $set.GetEnumerator() | ForEach-Object { Set-Item "env:$($_.Key)" $_.Value }
 & $Victory run $Exe --console series-s --execute

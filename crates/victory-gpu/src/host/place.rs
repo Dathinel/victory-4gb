@@ -62,8 +62,19 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    /// Whether the copy's bytes are the title's own although flights in the air (`written`) may write them
+    /// (`super::placed_is_titles`): the destination by what flights declare and what has landed there, and the
+    /// source either not declared or the title's by the rule for fills (`super::fill_is_titles`).
+    pub(super) fn titles(&self, written: &[(usize, usize)]) -> bool {
+        super::placed_is_titles(self.dst, self.len, touches(written, self.dst, self.dst + self.len))
+            && (!touches(written, self.src, self.src + self.len) || super::fill_is_titles(self.src, self.len))
+    }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
+        if self.titles(written) {
+            return Waits::No;
+        }
         let source = touches(written, self.src, self.src + self.len);
         if source && self.from.is_some() {
             return Waits::Yes;
@@ -76,10 +87,14 @@ impl Placed {
 
     /// At submission, in the order of the steps: the list's upload memory
     /// takes the source's bytes and, if `free` (no flight in the air may write
-    /// source or destination), title memory at the destination does. Gives
-    /// the bytes if it took them.
-    pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
-        if !free && self.from.is_none() {
+    /// source or destination) or `titles` ([`Placed::titles`]), title memory at
+    /// the destination does. Gives the bytes if it took them and the
+    /// destination's reference is to take them too (`free` alone: with flights
+    /// in the air the reference is left to this submission's landing, so that
+    /// a flight ahead of it does not find the bytes from before the copy to
+    /// differ from it and put them back).
+    pub(super) fn prepare(&self, free: bool, titles: bool) -> Option<Vec<u8>> {
+        if !free && !titles && self.from.is_none() {
             return None;
         }
         let mut bytes = vec![0u8; self.len];
@@ -89,11 +104,14 @@ impl Placed {
             // SAFETY: the list's own upload memory of that many bytes.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
-        if !free {
+        if !free && !titles {
             return None;
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
+        if !free {
+            return None;
+        }
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
         (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
@@ -294,6 +312,115 @@ impl HostList {
 
 #[cfg(test)]
 mod tests {
+    use super::{Placed, Waits};
+    use crate::host::placed_is_titles_rule;
+    use crate::shadow::Shadow;
+
+    fn placed(dst: usize, src: usize, len: usize, from: Option<usize>, backing: &mut [u8]) -> Placed {
+        Placed {
+            dst,
+            src,
+            len,
+            shadow: Shadow::unbacked(dst as u64, backing.as_mut_ptr(), len as u64, false),
+            from,
+        }
+    }
+
+    /// The destination rule: small copies only; an undeclared destination is
+    /// enough, a declared one only while no shader's write landed there lately.
+    #[test]
+    fn the_placed_title_rule() {
+        assert!(placed_is_titles_rule(16, false, || true, || panic!("the write history is not asked")));
+        for (len, declared, undeclared, landed, want) in [
+            (16, false, true, true, true),
+            (16, false, false, true, false),
+            (16, false, false, false, true),
+            (16, true, true, true, false),
+            (16, true, false, false, true),
+            (64 << 10, false, true, true, true),
+            ((64 << 10) + 1, false, true, false, false),
+        ] {
+            assert_eq!(
+                placed_is_titles_rule(len, declared, || undeclared, || landed),
+                want,
+                "len {len}, declared {declared}, undeclared {undeclared}, landed {landed}"
+            );
+        }
+    }
+
+    /// Flights that may write the source are waited for when the copy reads
+    /// it on the CPU; otherwise only readers of the destination wait. The copy
+    /// is too big for `VICTORY_PLACED_TITLE`, so the switch cannot change this.
+    #[test]
+    fn a_placed_copy_waits_for_its_source_or_readers() {
+        let len = (64 << 10) + 1;
+        let (dst, src) = (0x2000_0000usize, 0x1000_0000usize);
+        let mut backing = vec![0; len];
+        let copy = placed(dst, src, len, Some(1), &mut backing);
+        assert!(matches!(copy.waits(&[]), Waits::No));
+        assert!(matches!(copy.waits(&[(src, src + len)]), Waits::Yes));
+        assert!(matches!(copy.waits(&[(dst, dst + len)]), Waits::ForReaders));
+        let copy = placed(dst, src, len, None, &mut backing);
+        assert!(matches!(copy.waits(&[(src, src + len)]), Waits::ForReaders));
+    }
+
+    /// With nothing in the air, title memory takes the copy and the host
+    /// copy's reference is given the same bytes.
+    #[test]
+    fn a_free_placed_copy_writes_title_memory_and_gives_the_bytes() {
+        let len = 32;
+        let source: Vec<u8> = (0..len).map(|i| i as u8 + 1).collect();
+        let mut destination = vec![0; len];
+        let mut upload = vec![0; len];
+        let mut backing = vec![0; len];
+        let copy = placed(
+            destination.as_mut_ptr() as usize,
+            source.as_ptr() as usize,
+            len,
+            Some(upload.as_mut_ptr() as usize),
+            &mut backing,
+        );
+        let bytes = copy.prepare(true, false).expect("title memory took the copy");
+        assert_eq!(bytes, source);
+        assert_eq!(upload, source);
+        assert_eq!(destination, source);
+    }
+
+    /// Under flights the upload memory alone takes the source; where the copy
+    /// is the title's own, title memory takes it too, but its host copy's
+    /// reference is left to the landing.
+    #[test]
+    fn a_placed_copy_under_flights_writes_title_memory_only_for_the_title() {
+        let len = 32;
+        let source: Vec<u8> = (0..len).map(|i| 0x80u8 + i as u8).collect();
+        let mut destination = vec![0; len];
+        let mut upload = vec![0; len];
+        let mut backing = vec![0; len];
+        let copy = placed(
+            destination.as_mut_ptr() as usize,
+            source.as_ptr() as usize,
+            len,
+            Some(upload.as_mut_ptr() as usize),
+            &mut backing,
+        );
+        assert!(copy.prepare(false, false).is_none());
+        assert_eq!(upload, source);
+        assert_eq!(destination, vec![0; len]);
+
+        let mut destination = vec![0; len];
+        let mut upload = vec![0; len];
+        let copy = placed(
+            destination.as_mut_ptr() as usize,
+            source.as_ptr() as usize,
+            len,
+            Some(upload.as_mut_ptr() as usize),
+            &mut backing,
+        );
+        assert!(copy.prepare(false, true).is_none());
+        assert_eq!(upload, source);
+        assert_eq!(destination, source);
+    }
+
     /// What copies with two sides cost to make (ignored: a measurement for
     /// `VICTORY_CARD_ALL`): buffers of 64 KiB on the card and in the PC's
     /// memory.

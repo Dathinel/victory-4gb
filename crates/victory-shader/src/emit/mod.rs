@@ -556,9 +556,18 @@ pub fn emit(
     if !matches!(first, Err(ShaderError::Unsupported { .. })) || !loops_wave(native) {
         return first;
     }
+    // Put back on the way out, also if the translation unwinds: the flag is the thread's.
+    struct Back;
+    impl Drop for Back {
+        fn drop(&mut self) {
+            LOOPS_OFF.with(|off| off.set(false));
+        }
+    }
     LOOPS_OFF.with(|off| off.set(true));
-    let again = emit_once(c, native, p, st, io, res);
-    LOOPS_OFF.with(|off| off.set(false));
+    let again = {
+        let _back = Back;
+        emit_once(c, native, p, st, io, res)
+    };
     match again {
         Ok(shader) => {
             if std::env::var_os("VICTORY_WAVE_WHY").is_some() {

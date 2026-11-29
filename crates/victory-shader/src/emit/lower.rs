@@ -26,7 +26,7 @@ use crate::structure::{Atom, Bool, LaneExit, Structured};
 pub(super) mod intersect;
 #[path = "first_init.rs"]
 mod first_init;
-pub(super) use first_init::loop_branches;
+pub(super) use first_init::{branches_around, loop_branches, selects_on_mask_data};
 
 type Why = &'static str;
 
@@ -581,21 +581,6 @@ fn control_regions(st: &Structured, skip_wide: bool) -> Option<Vec<(usize, Vec<b
         regions.push((d, seen));
     }
     Some(regions)
-}
-
-/// The per-lane branches (by block) whose regions hold a block of `needs` (blocks where two
-/// host waves must meet, [`take_needs`]): the ones to take wave-wide
-/// ([`crate::structure::structure_wide`]) so that every lane runs those blocks. None if one
-/// of them is a branch whose wave-wide meaning is not known ([`Structured::wave_any`]).
-pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<usize>> {
-    let mut out = Vec::new();
-    for (d, region) in lane_regions(st)? {
-        if needs.iter().any(|&b| region.get(b).copied().unwrap_or(false)) {
-            st.wave_any.get(d).copied().flatten()?;
-            out.push(d);
-        }
-    }
-    Some(out)
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
@@ -1642,19 +1627,6 @@ pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
         Operand::Scalar { code, .. } if code != NULL => i.read(Reg::S(code)).is_some_and(is_mask),
         _ => false,
     })
-}
-
-/// A select (`v_cndmask_b32`) on a mask the code holds as a number, not one it
-/// tracks as lanes (a constant bit pattern, one loaded from memory): the
-/// lowering takes this lane's bit of it, which is the console's bit only where
-/// host lanes are the console's.
-pub(super) fn selects_on_mask_data(st: &Structured, i: &Inst) -> bool {
-    let Fields::Valu(v) = &i.fields else {
-        return false;
-    };
-    i.name() == "v_cndmask_b32"
-        && matches!(v.src.get(2), Some(&Operand::Scalar { code, .. })
-            if i.read(Reg::S(code)).is_some_and(|m| !st.masks.contains_key(&m)))
 }
 
 /// The parameters packing 16-bit rows two per dword and where each lays

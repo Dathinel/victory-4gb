@@ -85,6 +85,8 @@ fn build() -> [u8; 32] {
             "VICTORY_LDS_FIRST_INIT",
             // The per-lane branches of a program's loops, taken by each host wave together.
             "VICTORY_LOOPS_WAVE",
+            // An exchange of paired host waves meets once, on its meet site's own dwords.
+            "VICTORY_PAIR_SLOTS",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

@@ -69,7 +69,7 @@ $form.Controls.Add($far)
 
 # The long defrag choice wraps in its fixed half of the window; the short ones size themselves.
 $noDefrag = New-Object System.Windows.Forms.CheckBox
-$noDefrag.Text = "Leave the decal heap's defrag out (faster; some decals black)"; $noDefrag.Checked = [bool]$saved.NoDefrag
+$noDefrag.Text = "Leave the decal heap's defrag out (9-25 ms faster; decals may suffer)"; $noDefrag.Checked = [bool]$saved.NoDefrag
 $noDefrag.Location = New-Object System.Drawing.Point 150, 196; $noDefrag.Size = New-Object System.Drawing.Size 194, 38
 $form.Controls.Add($noDefrag)
 $joinBarriers = New-Object System.Windows.Forms.CheckBox

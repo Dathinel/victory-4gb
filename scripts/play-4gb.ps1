@@ -20,7 +20,9 @@
   The sea's light (three compute programs that 32-lane cards refuse otherwise) is on by default:
   about 3 % of the frame on the RTX 3050 Laptop. -NoWaterLight leaves it out.
 
-  -NoDefrag leaves the decal heap's defrag out (faster; decals such as bottle labels can come out black).
+  -NoDefrag leaves the decal heap's defrag out: 9 to 25 ms a frame faster on the RTX 3050 Laptop (card time 37 to 14 ms
+  at sea, 55 to 35 ms in the prison cell), no difference seen in the picture over 3 runs each way in those two
+  scenes; decals such as bottle labels are said to come out black without it and were not in view.
   -LowEngine lowers shadow, volumetric, tree tessellation, grass-shadow and tessellation work in the title's engine.
   -JoinBarriers joins barrier calls into fewer, larger ones.
   -Sharpen sharpens the 3D picture after upscaling.

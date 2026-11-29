@@ -488,6 +488,10 @@ impl Player {
 
     /// The commands that copy the texels of `spots` to [`PROBE`] from `first`
     /// on; `copied`: a copy to them went before.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the copy planner's borrowed inputs are kept separate because grouping them would reshape the internal call flow"
+    )]
     fn take(
         &self,
         spots: &[Spot],

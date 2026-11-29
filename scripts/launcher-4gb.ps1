@@ -12,7 +12,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
 $play = Join-Path $PSScriptRoot 'play-4gb.ps1'
 $memory = Join-Path $PSScriptRoot 'launcher-4gb.json'
-$saved = @{ Exe = ''; Quality = 'low'; Texture = '(profile)'; Render = '(profile)'; Water = $true; Far = $false
+$saved = @{ Exe = ''; Quality = 'medium'; Texture = '(profile)'; Render = '(profile)'; Water = $true; Far = $false
     NoDefrag = $false; JoinBarriers = $false; Sharpen = $false; Aniso4 = $false; Extra = '' }
 if (Test-Path $memory) {
     try { (Get-Content $memory -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $saved[$_.Name] = $_.Value } } catch {}
@@ -69,7 +69,7 @@ $form.Controls.Add($far)
 
 # The long defrag choice wraps in its fixed half of the window; the short ones size themselves.
 $noDefrag = New-Object System.Windows.Forms.CheckBox
-$noDefrag.Text = "Leave the decal heap's defrag out (9-25 ms faster; decals may suffer)"; $noDefrag.Checked = [bool]$saved.NoDefrag
+$noDefrag.Text = "Also leave the defrag's companion pass out (sea may turn white)"; $noDefrag.Checked = [bool]$saved.NoDefrag
 $noDefrag.Location = New-Object System.Drawing.Point 150, 196; $noDefrag.Size = New-Object System.Drawing.Size 194, 38
 $form.Controls.Add($noDefrag)
 $joinBarriers = New-Object System.Windows.Forms.CheckBox

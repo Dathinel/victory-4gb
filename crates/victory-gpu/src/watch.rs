@@ -4060,6 +4060,19 @@ fn page_protection(at: usize) -> Option<u32> {
     (ok && flags & 1 != 0).then_some(((flags >> 4) & 0x7ff) as u32)
 }
 
+/// The system answers for the page an address lies in, not only for a page's first byte: a
+/// write fault's address is any byte of the page.
+#[cfg(test)]
+#[test]
+fn page_protection_answers_for_an_address_inside_a_page() {
+    let bytes = vec![7u8; 3 * 4096];
+    let inside = bytes.as_ptr() as usize + 4096 + 0x128;
+    assert_ne!(inside % 4096, 0);
+    // (touched above, so in memory) read-write is protection 4
+    assert_eq!(page_protection(inside), Some(4));
+    assert!(writable(inside));
+}
+
 /// Whether `at` is committed read-write memory now.
 fn writable(at: usize) -> bool {
     use windows_sys::Win32::System::Memory::{

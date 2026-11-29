@@ -472,9 +472,31 @@ pub(crate) fn early(p: &Arc<Pending>) {
         return;
     }
     if !p.shaders.is_empty() && (p.scene_input || super::library::wanted_early(&p.key)) {
+        if early_not(&p.key, p.shaders.iter().map(|s| s.hash.as_str()), early_not_list()) {
+            tracing::info!(key = %p.key, shaders = %hashes(p), "a pipeline not started early (VICTORY_EARLY_NOT)");
+            return;
+        }
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, if p.scene_input { REQUESTED } else { EARLY });
     }
+}
+
+/// `VICTORY_EARLY_NOT=<pipeline key or shader hash>[,..]`: pipelines that are
+/// not started at creation though an earlier run drew with them; they are
+/// made at their first draw or dispatch, as on a cold start. For finding
+/// the pass that goes wrong when it is ready during loading (cool_fox
+/// issue 59: bands of colour and no clouds on warm starts).
+fn early_not_list() -> &'static [String] {
+    static LIST: OnceLock<Vec<String>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        std::env::var("VICTORY_EARLY_NOT")
+            .map(|v| v.split(',').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default()
+    })
+}
+
+fn early_not<'a>(key: &str, mut hashes: impl Iterator<Item = &'a str>, list: &[String]) -> bool {
+    !list.is_empty() && (list.iter().any(|l| l == key) || hashes.any(|h| list.iter().any(|l| l == h)))
 }
 
 /// Whether the frame's budget is one for all threads together: a thread
@@ -1233,6 +1255,15 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(matches!(p.made.get(), Some(None)));
+    }
+
+    #[test]
+    fn early_not_matches_a_key_or_a_shader_hash() {
+        let list = ["aaaa".to_owned(), "1111".to_owned()];
+        assert!(early_not("aaaa", ["2222"].into_iter(), &list));
+        assert!(early_not("bbbb", ["2222", "1111"].into_iter(), &list));
+        assert!(!early_not("bbbb", ["2222"].into_iter(), &list));
+        assert!(!early_not("aaaa", ["1111"].into_iter(), &[]));
     }
 
     #[test]

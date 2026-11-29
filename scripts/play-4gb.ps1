@@ -155,7 +155,7 @@ if (-not (Test-Path $Exe)) { throw "no $Exe" }
 # starts on the RTX 3050 Laptop came out in bands of colour and without clouds, and 2 of 2 without it
 # were clean (cool_fox issue 59). The pipelines still come from the host's library, in about 20 s
 # after the world loads; the list is written again during play.
-# shortcut: looks in VICTORY_CACHE_DIR or %LOCALAPPDATA%ictory\cache only, not a cache_dir set in the config file; drop this when the early start is fixed in the layer.
+# shortcut: looks in VICTORY_CACHE_DIR or %LOCALAPPDATA%\victory\cache only, not a cache_dir set in the config file; drop this when the early start is fixed in the layer.
 if (-not $KeepEarly) {
     $cache = if ($set.VICTORY_CACHE_DIR) { $set.VICTORY_CACHE_DIR } elseif ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'victory\cache' }
     Remove-Item (Join-Path $cache 'pipelines\early-pipelines.txt') -ErrorAction SilentlyContinue

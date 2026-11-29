@@ -521,6 +521,9 @@ fn sweep() {
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
+        if crate::residency::shared_pressure_on() && crate::residency::critical_commit() {
+            bury(FINISHED.load(Ordering::Acquire));
+        }
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -580,12 +583,34 @@ pub(crate) fn bury_lag() -> u64 {
     })
 }
 
+/// Emergency WDDM SHARED / commit reclaim when an allocation or command list
+/// hits `E_OUTOFMEMORY`, throttled so concurrent callers don't spin.
+fn emergency_reclaim() {
+    if !crate::residency::shared_pressure_on() {
+        return;
+    }
+    static LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = coarse_ms();
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if now < last + 250
+        || LAST_MS
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    bury(FINISHED.load(Ordering::Acquire));
+    trim_spare_chunks();
+    crate::pool::room(host().and_then(|h| h.video_memory()));
+}
+
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers of a queue come in order, but for a submission begun between a
 /// thread's two looks ([`retire`]): what follows such a one is dropped a
 /// little later than it could be.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
+    let lag = if crate::residency::shared_pressure_on() && crate::residency::critical_commit() { 0 } else { bury_lag() };
+    let finished = finished.saturating_sub(lag);
     let mut done: Vec<(u64, Retired)> = Vec::new();
     for queue in &RETIRED {
         let mut retired = queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -7709,7 +7734,7 @@ impl HostList {
         };
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
-        let recorded = unsafe {
+        let record_prelude = || unsafe {
             allocator.Reset().and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !to_copy.is_empty() {
@@ -7724,6 +7749,16 @@ impl HostList {
                 list.Close()
             })
         };
+        let mut recorded = record_prelude();
+        if crate::residency::shared_pressure_on()
+            && let Err(ref e) = recorded
+            && e.code() == windows::Win32::Foundation::E_OUTOFMEMORY
+        {
+            crate::residency::allocation_error(e);
+            emergency_reclaim();
+            crate::shadow::let_go_idle();
+            recorded = record_prelude();
+        }
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
@@ -9963,6 +9998,9 @@ impl Host {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
                 crate::residency::allocation_error(&e);
+                if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                    emergency_reclaim();
+                }
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
             }
@@ -10975,6 +11013,12 @@ impl Host {
         match made {
             Ok(()) => Some((buffer?, data.cast())),
             Err(e) => {
+                if crate::residency::shared_pressure_on() {
+                    crate::residency::allocation_error(&e);
+                    if e.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+                        emergency_reclaim();
+                    }
+                }
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }

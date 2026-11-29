@@ -6,6 +6,8 @@ use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORY
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
+static SHARED_CRITICAL: AtomicBool = AtomicBool::new(false);
 static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
 
 fn memory_status() -> Option<MEMORYSTATUSEX> {
@@ -103,12 +105,53 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SharedPressure {
+    Normal,
+    Pressured,
+    Critical,
+}
+
+fn shared_pressure(used: u64, budget: u64) -> SharedPressure {
+    if budget == 0 {
+        return SharedPressure::Normal;
+    }
+    let pct = (u128::from(used) * 100 / u128::from(budget)) as u64;
+    if pct >= 88 {
+        SharedPressure::Critical
+    } else if pct >= 80 {
+        SharedPressure::Pressured
+    } else {
+        SharedPressure::Normal
+    }
+}
+
+pub(crate) fn shared_pressure_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHARED_PRESSURE").is_none_or(|v| v != "0"))
+}
+
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
+    if shared_pressure_on()
+        && let Some([_, _, shared_budget, shared_used]) = crate::host::host().and_then(|h| h.video_memory())
+    {
+        let pressure = shared_pressure(shared_used, shared_budget);
+        let was_critical = SHARED_CRITICAL.load(Ordering::Relaxed);
+        SHARED_PRESSURED.store(pressure != SharedPressure::Normal, Ordering::Relaxed);
+        SHARED_CRITICAL.store(pressure == SharedPressure::Critical, Ordering::Relaxed);
+        if pressure == SharedPressure::Critical && !was_critical {
+            tracing::warn!(
+                shared_mb = shared_used >> 20,
+                shared_budget_mb = shared_budget >> 20,
+                "WDDM shared GPU memory critical (>=88%): trimming pools and flushing retired buffers"
+            );
+        }
+    }
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
-    let was = pressured();
+    let was = PRESSURED.load(Ordering::Relaxed);
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
         PRESSURED.store(pressure, Ordering::Relaxed);
@@ -136,14 +179,17 @@ pub(crate) fn headroom() -> Option<u64> {
 }
 
 pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
+    PRESSURED.load(Ordering::Relaxed) || (shared_pressure_on() && SHARED_PRESSURED.load(Ordering::Relaxed))
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+/// True when OS commit headroom is critically low (< 1.5 GiB), WDDM shared GPU
+/// memory is >= 88% of budget, or an allocation just failed with `E_OUTOFMEMORY`,
+/// requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
+        || (shared_pressure_on() && SHARED_CRITICAL.load(Ordering::Relaxed))
+        || sample_commit(now) < 1536 * MIB
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -185,6 +231,16 @@ mod tests {
         assert!(next_pressure(true, 6 * GIB, 5 * GIB));
         assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
         assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+    }
+
+    #[test]
+    fn shared_pressure_uses_budget_thresholds() {
+        assert_eq!(shared_pressure(1, 0), SharedPressure::Normal);
+        assert_eq!(shared_pressure(79, 100), SharedPressure::Normal);
+        assert_eq!(shared_pressure(80, 100), SharedPressure::Pressured);
+        assert_eq!(shared_pressure(87, 100), SharedPressure::Pressured);
+        assert_eq!(shared_pressure(88, 100), SharedPressure::Critical);
+        assert_eq!(shared_pressure(100, 100), SharedPressure::Critical);
     }
 
     #[test]

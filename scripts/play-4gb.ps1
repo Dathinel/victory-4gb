@@ -21,6 +21,7 @@
   about 3 % of the frame on the RTX 3050 Laptop. -NoWaterLight leaves it out.
 
   -NoDefrag leaves the decal heap's defrag out (faster; decals such as bottle labels can come out black).
+  -LowEngine lowers shadow, volumetric, tree tessellation, grass-shadow and tessellation work in the title's engine.
   -JoinBarriers joins barrier calls into fewer, larger ones.
   -Sharpen sharpens the 3D picture after upscaling.
   -Aniso4 caps anisotropic filtering at 4x.
@@ -46,6 +47,8 @@ param(
     # The title's own level-of-detail settings lowered (LOD scale 0.35 for Series S's 0.5, small objects
     # culled 2.5 times sooner, vehicles half a level down): fewer draws a frame, less far away.
     [switch]$LessFar,
+    # The engine's shadow, volumetric, tree tessellation, grass-shadow and tessellation settings lowered.
+    [switch]$LowEngine,
     # Leaves the decal heap's defrag out: several milliseconds of card time a frame on 4 GB cards;
     # without it decals such as bottle labels can come out black.
     [switch]$NoDefrag,
@@ -117,6 +120,14 @@ if ($LessFar) {
     $set.VICTORY_LOD_SCALE = '0.35'
     $set.VICTORY_SMALL_CULL = '2.5'
     $set.VICTORY_VEHICLE_LOD_BIAS = '0.5'
+}
+if ($LowEngine) {
+    $set.VICTORY_LOW_SHADOWS = '1'
+    $set.VICTORY_LOW_VOLUMETRIC = '1'
+    $set.VICTORY_TREE_TESS = '0'
+    $set.VICTORY_GRASS_SHADOWS = '0'
+    $set.VICTORY_SHADOW_EXTRAS = '0'
+    $set.VICTORY_TESS_LOW = '1'
 }
 if ($JoinBarriers) { $set.VICTORY_JOIN_BARRIERS = '1' }
 if ($Sharpen) { $set.VICTORY_SHARPEN = '0.55' }

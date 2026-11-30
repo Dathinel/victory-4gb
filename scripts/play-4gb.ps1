@@ -5,9 +5,13 @@
 .DESCRIPTION
   -Quality picks a preset; -TextureScale, -RenderScale and -TextureBudgetMB override it.
 
-    low     textures at 0.25, render scale 0.5   (the set every measurement in the README uses)
-    medium  textures at 0.5,  render scale 0.5
-    high    textures at 1,    the title's own render size, 2,500 MB of textures (slow; a look, not a way to play)
+    low     everything that costs frame time lowered: textures at 0.25, render scale 0.5, the engine's
+            own shadow, volumetric and tessellation settings low (-LowEngine), less drawn far away
+            (-LessFar) and no light through the sea (-NoWaterLight). For the most frames on 4 GB.
+    medium  textures at 0.25, render scale 0.5, the sea's light on. The default, and the set the
+            measurements are made with (it was called "low" before 30 November).
+    high    for cards with more memory: textures at 1, the title's own render size, 2,500 MB of
+            textures. On a 4 GB card it is a look, not a way to play.
 
   Texture scale is per side: 0.5 keeps a quarter of a texture's bytes, 0.25 a sixteenth
   (VICTORY_TEXTURE_DROP_MIPS 1 and 2). On a 4 GB card the layer lets title textures fill about
@@ -20,6 +24,9 @@
   The sea's light (three compute programs that 32-lane cards refuse otherwise) is on by default:
   about 3 % of the frame on the RTX 3050 Laptop. -NoWaterLight leaves it out.
 
+  -LowEngine lowers shadow, volumetric, tree tessellation, grass-shadow and tessellation work in the title's engine.
+  -LessFar lowers the title's own level-of-detail distances: fewer draws a frame, less far away.
+
 .EXAMPLE
   scripts\play-4gb.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
 .EXAMPLE
@@ -29,12 +36,17 @@
 #>
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('low', 'medium', 'high')][string]$Quality = 'low',
+    [ValidateSet('low', 'medium', 'high')][string]$Quality = 'medium',
     [ValidateSet('1', '0.5', '0.25')][string]$TextureScale,
     [ValidateSet('0.5', 'native')][string]$RenderScale,
     [int]$TextureBudgetMB,
     # Leaves the water's transmission programs untranslated, as before (dark sea, about 3 % less frame).
     [switch]$NoWaterLight,
+    # The title's own level-of-detail settings lowered (LOD scale 0.35 for Series S's 0.5, small objects
+    # culled 2.5 times sooner, vehicles half a level down): fewer draws a frame, less far away.
+    [switch]$LessFar,
+    # The engine's shadow, volumetric, tree tessellation, grass-shadow and tessellation settings lowered.
+    [switch]$LowEngine,
     # Keeps pipelines\early-pipelines.txt of the cache folder (removed before each start otherwise:
     # with it the second and later runs come out in bands of colour and without clouds).
     [switch]$KeepEarly,
@@ -54,10 +66,11 @@ if (-not $Victory) {
 
 $presets = @{
     low    = @{ Texture = '0.25'; Render = '0.5';    Budget = 0 }
-    medium = @{ Texture = '0.5';  Render = '0.5';    Budget = 0 }
+    medium = @{ Texture = '0.25'; Render = '0.5';    Budget = 0 }
     high   = @{ Texture = '1';    Render = 'native'; Budget = 2500 }
 }
 $p = $presets[$Quality]
+if ($Quality -eq 'low') { $LowEngine = $true; $LessFar = $true; $NoWaterLight = $true }
 if ($TextureScale) { $p.Texture = $TextureScale }
 if ($RenderScale) { $p.Render = $RenderScale }
 if ($PSBoundParameters.ContainsKey('TextureBudgetMB')) { $p.Budget = $TextureBudgetMB }
@@ -90,6 +103,19 @@ if ($p.Render -eq '0.5') {
 # The three water transmission programs (the light through the sea, and underwater) translate on
 # 32-lane cards only with the wave-wide form tried last. Without them the sea is a dark grey-blue.
 if (-not $NoWaterLight) { $set.VICTORY_WAVE_WIDE = 'last' }
+if ($LessFar) {
+    $set.VICTORY_LOD_SCALE = '0.35'
+    $set.VICTORY_SMALL_CULL = '2.5'
+    $set.VICTORY_VEHICLE_LOD_BIAS = '0.5'
+}
+if ($LowEngine) {
+    $set.VICTORY_LOW_SHADOWS = '1'
+    $set.VICTORY_LOW_VOLUMETRIC = '1'
+    $set.VICTORY_TREE_TESS = '0'
+    $set.VICTORY_GRASS_SHADOWS = '0'
+    $set.VICTORY_SHADOW_EXTRAS = '0'
+    $set.VICTORY_TESS_LOW = '1'
+}
 if ($p.Budget -gt 0) { $set.VICTORY_TEXTURE_BUDGET_MB = "$($p.Budget)" }
 # rt_off_hashes.txt: the ray-tracing resolves (trustno1-coder's list). rt_work_off_hashes.txt: work done
 # only for ray tracing, which does not run here: the 41 bvh_skinning programs (about 22 ms of card
@@ -108,7 +134,8 @@ foreach ($pair in ($More | ForEach-Object { "$_" -split ";" } | Where-Object { $
     if ($value) { $set[$name] = $value.Trim() } else { $set.Remove($name) }
 }
 
-"quality ${Quality}: textures at $($p.Texture), render scale $($p.Render)" + $(if ($p.Budget) { ", $($p.Budget) MB of textures" })
+"quality ${Quality}: textures at $($p.Texture), render scale $($p.Render)" + $(if ($p.Budget) { ", $($p.Budget) MB of textures" }) +
+    $(if ($LowEngine) { ', engine settings low' }) + $(if ($LessFar) { ', less drawn far away' }) + $(if ($NoWaterLight) { ', no light through the sea' })
 if ($Show) {
     $set.GetEnumerator() | ForEach-Object {
         $v = $_.Value; if ($v.Length -gt 60) { $v = $v.Substring(0, 40) + "... ($($v.Length) characters)" }

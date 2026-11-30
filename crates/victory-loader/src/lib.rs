@@ -24,8 +24,10 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+pub mod engine;
 #[cfg(windows)]
 pub mod frame_rate;
+pub mod patched;
 pub mod prepare;
 pub(crate) mod publish;
 pub mod resolution;

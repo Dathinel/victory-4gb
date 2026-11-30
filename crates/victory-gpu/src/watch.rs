@@ -463,7 +463,7 @@ fn ask_early(every: std::time::Duration) {
                 idle = 0;
             }
             round += 1;
-            if round % 64 == 0 {
+            if round.is_multiple_of(64) {
                 hot.retain(|_, n| {
                     *n /= 2;
                     *n > 0
@@ -3092,6 +3092,18 @@ mod tests {
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }
 
+    /// Where `bytes` of a test's memory here go: a 4 MiB cell of their own,
+    /// a cell apart from the next, far from where the system puts the
+    /// memory of the other tests. A copy of title memory covers the 4 MiB
+    /// around it (`crate::shadow`'s window), so the tests that make the host
+    /// device, run beside these, refreshed and wrote copies whose windows
+    /// took in blocks these tests had just guarded.
+    fn far(bytes: usize) -> usize {
+        const CELL: usize = 4 << 20;
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0x5000_0000_0000);
+        NEXT.fetch_add(bytes.next_multiple_of(CELL) + CELL, std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The runtime maps a view and then tells us; a copy's refresh on another
     /// thread can guard it in between. Told, it is the title's to write: a
     /// block left read-only and forgotten would be an access violation in
@@ -3100,7 +3112,7 @@ mod tests {
     fn a_block_guarded_before_we_were_told_of_its_view_can_be_written() {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Memory::{
-            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, UnmapViewOfFile,
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFileEx, UnmapViewOfFile,
         };
         // SAFETY: a pagefile section of two blocks, mapped read-write; the
         // view holds it.
@@ -3114,7 +3126,7 @@ mod tests {
                 std::ptr::null(),
             );
             assert!(!section.is_null());
-            let view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK);
+            let view = MapViewOfFileEx(section, FILE_MAP_WRITE, 0, 0, 2 * BLOCK, far(2 * BLOCK) as *const _);
             CloseHandle(section);
             view
         };

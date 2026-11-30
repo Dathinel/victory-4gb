@@ -12,7 +12,7 @@ Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 
 $play = Join-Path $PSScriptRoot 'play-4gb.ps1'
 $memory = Join-Path $PSScriptRoot 'launcher-4gb.json'
-$saved = @{ Exe = ''; Quality = 'low'; Texture = '(profile)'; Render = '(profile)'; Water = $true; Extra = '' }
+$saved = @{ Exe = ''; Quality = 'medium'; Texture = '(profile)'; Render = '(profile)'; Water = $true; Extra = '' }
 if (Test-Path $memory) {
     try { (Get-Content $memory -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $saved[$_.Name] = $_.Value } } catch {}
 }

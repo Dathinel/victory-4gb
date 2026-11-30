@@ -1187,6 +1187,10 @@ impl Player {
         })
     }
 
+    #[allow(
+        clippy::if_same_then_else,
+        reason = "the descriptor layout choice is kept explicit because the intended non-SRV flags word is unclear"
+    )]
     fn slot_text(&self, s: &Slot) -> String {
         let word = |i: usize| {
             u32::from_le_bytes([

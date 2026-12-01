@@ -5,13 +5,15 @@
 //! writes it (view creation and descriptor copies) and again when a draw
 //! reads it through a table and finds the slot changed.
 
-use std::sync::Mutex;
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
+use crate::shadow::Shadow;
 
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
 /// a set of 70,000 under its lock kept everyone who writes slots waiting for
@@ -156,7 +158,7 @@ pub(crate) struct HostHeap {
     /// A lock for each slot: one for the heap was what the recording threads
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
-    kept: Box<[Mutex<Option<ID3D12Resource>>]>,
+    kept: KeptSlots,
     /// Where the search for free dynamic slots starts, and which are taken
     /// (by lists not yet reset).
     next: Mutex<(u32, Vec<bool>)>,
@@ -1644,7 +1646,7 @@ impl HostHeap {
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
-            kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            kept: KeptSlots::new(count + extra, descriptor_srv_reuse_enabled()),
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
@@ -2194,7 +2196,7 @@ impl HostHeap {
             };
             if let Some(kept) = make(&view, self.at(slot)) {
                 self.put(slot);
-                self.keep(slot, kept);
+                self.keep_view(slot, kept);
                 remade += 1;
             }
         }
@@ -2475,7 +2477,7 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.clear_twin(index);
                 self.made.set(index, key);
-                self.keep(index, kept);
+                self.keep_view(index, kept);
                 (true, stale)
             } else {
                 (false, stale)
@@ -2539,7 +2541,7 @@ impl HostHeap {
                 let was = shown;
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
-                self.keep(f.index, kept);
+                self.keep_view(f.index, kept);
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -2845,7 +2847,7 @@ impl HostHeap {
         self.put(index);
         self.twin_made(index, kept.is_some() && twinned(view));
         self.write_stride(index, if kept.is_some() { view_stride_word(view) } else { 0 });
-        self.keep(index, kept.flatten());
+        self.keep_view(index, kept.flatten());
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -2964,49 +2966,42 @@ impl HostHeap {
 
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
-            return;
-        };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same again: nothing to retire.
-            if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource)
-        };
+        self.keep_view(index, resource.map(RetainedView::Resource));
+    }
+    fn keep_view(&self, index: u32, view: Kept) {
+        self.publish_retained(index, view.map(Cow::Owned));
+    }
+    fn keep_ref(&self, index: u32, view: Option<&RetainedView>) {
+        self.publish_retained(index, view.map(Cow::Borrowed));
+    }
+    fn publish_retained(&self, index: u32, view: Option<Cow<'_, RetainedView>>) {
         // A running submission may still read the old resource through
-        // this slot.
-        if let Some(old) = old {
-            crate::host::retire_resource(old);
+        // this slot. A shared SRV keeps its CPU shadow through retirement too.
+        match self.kept.replace(index, view) {
+            Some(RetainedView::Resource(resource)) => crate::host::retire_resource(resource),
+            Some(RetainedView::SharedSrv(binding)) => crate::host::retire(binding),
+            None => (),
         }
     }
-
-    /// [`HostHeap::keep`] for a borrowed resource, cloned only when it differs.
-    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
-        let Some(slot) = self.kept.get(index as usize) else {
-            return;
-        };
-        let old = {
-            use windows::core::Interface;
-            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
-            // The same raw resource again: no AddRef only to let it go.
-            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
-                return;
-            }
-            std::mem::replace(&mut *slot, resource.cloned())
-        };
-        // A running submission may still read the old resource through
-        // this slot.
-        if let Some(old) = old {
-            crate::host::retire_resource(old);
-        }
-    }
-
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
-        self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.kept.resource(index)
+    }
+    /// Refresh the backing the native slot actually published. A new named
+    /// lookup could allocate or refresh a different copy after a reuse hit.
+    pub(crate) fn buffer_copy_at(&self, index: u32, view: &View) -> Option<(Arc<Shadow>, u64, u64)> {
+        const BUFFER: u32 = D3D12_SRV_DIMENSION_BUFFER.0 as u32;
+        let buffer_srv = match view {
+            View::Shader(_, Some(desc)) => desc[1] == BUFFER,
+            View::Placed(false, resource, desc) => resource[0] == 1 && desc[1] == BUFFER,
+            _ => false,
+        };
+        if buffer_srv && let Some(binding) = self.kept.shared_srv(index)
+            && buffer_range(view) == Some((binding.address, binding.len))
+        {
+            return Some((binding.shadow.clone(), binding.address, binding.len));
+        }
+        buffer_copy(view)
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
@@ -3451,7 +3446,7 @@ impl HostHeap {
                 self.put(index);
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep_view(index, kept.flatten());
             self.quick_is(index, if later { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -3774,8 +3769,108 @@ fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     ))
 }
 
-/// The host resource a slot made by [`make`] views, if any.
-type Kept = Option<ID3D12Resource>;
+pub(crate) fn descriptor_srv_reuse_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_DESCRIPTOR_SRV_REUSE").is_some_and(|v| v == "1"))
+}
+
+/// The native resource a slot views, plus the exact refresh range when an
+/// SRV borrowed a containing window.
+type Kept = Option<RetainedView>;
+
+struct SharedSrv {
+    shadow: Arc<Shadow>,
+    address: u64,
+    len: u64,
+}
+
+#[derive(Clone)]
+enum RetainedView {
+    Resource(ID3D12Resource),
+    SharedSrv(Arc<SharedSrv>),
+}
+
+impl RetainedView {
+    fn resource(&self) -> &ID3D12Resource {
+        match self {
+            Self::Resource(resource) => resource,
+            Self::SharedSrv(binding) => &binding.shadow.buffer,
+        }
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Resource(a), Self::Resource(b)) => same_resource(Some(a), Some(b)),
+            (Self::SharedSrv(a), Self::SharedSrv(b)) =>
+                Arc::ptr_eq(&a.shadow, &b.shadow) && (a.address, a.len) == (b.address, b.len),
+            _ => false,
+        }
+    }
+}
+
+fn same_resource(a: Option<&ID3D12Resource>, b: Option<&ID3D12Resource>) -> bool {
+    use windows::core::Interface;
+    a.map(Interface::as_raw) == b.map(Interface::as_raw)
+}
+
+/// Keep the original per-slot footprint when the experiment is off. Both
+/// representations use a single lock per slot for its retained payload.
+enum KeptSlots {
+    Resources(Box<[Mutex<Option<ID3D12Resource>>]>),
+    WithSrv(Box<[Mutex<Kept>]>),
+}
+
+impl KeptSlots {
+    fn new(count: u32, reuse: bool) -> Self {
+        if reuse {
+            Self::WithSrv((0..count).map(|_| Mutex::new(None)).collect())
+        } else {
+            Self::Resources((0..count).map(|_| Mutex::new(None)).collect())
+        }
+    }
+
+    fn replace(&self, index: u32, view: Option<Cow<'_, RetainedView>>) -> Kept {
+        match self {
+            Self::Resources(slots) => {
+                let mut slot = slots.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+                if same_resource(slot.as_ref(), view.as_deref().map(RetainedView::resource)) {
+                    return None;
+                }
+                let resource = view.map(|view| match view.into_owned() {
+                    RetainedView::Resource(resource) => resource,
+                    RetainedView::SharedSrv(binding) => binding.shadow.buffer.clone(),
+                });
+                std::mem::replace(&mut *slot, resource).map(RetainedView::Resource)
+            }
+            Self::WithSrv(slots) => {
+                let mut slot = slots.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+                match (slot.as_ref(), view.as_deref()) {
+                    (None, None) => return None,
+                    (Some(a), Some(b)) if a.same(b) => return None,
+                    _ => {}
+                }
+                std::mem::replace(&mut *slot, view.map(Cow::into_owned))
+            }
+        }
+    }
+
+    fn resource(&self, index: u32) -> Option<ID3D12Resource> {
+        match self {
+            Self::Resources(slots) => slots.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+            Self::WithSrv(slots) => slots.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner())
+                .as_ref().map(|view| view.resource().clone()),
+        }
+    }
+
+    fn shared_srv(&self, index: u32) -> Option<Arc<SharedSrv>> {
+        let Self::WithSrv(slots) = self else { return None };
+        let slot = slots.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref()? {
+            RetainedView::SharedSrv(binding) => Some(binding.clone()),
+            RetainedView::Resource(_) => None,
+        }
+    }
+}
 
 /// A structured buffer view (`first`, `count` elements of `stride` bytes,
 /// `offset` bytes into its host copy) as a raw view of the same bytes:
@@ -3899,31 +3994,22 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
-fn buffer_srv(
-    address: u64,
-    len: u64,
+fn srv_with_offset(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
-    at: D3D12_CPU_DESCRIPTOR_HANDLE,
-    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
-    let mut offset = shadow.offset(address);
-    let unit = element_size(&desc);
-    // SAFETY: a buffer view's union member.
-    let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
-    let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
-    if !std::sync::Arc::ptr_eq(&home, &shadow) {
-        // Its own bytes: it begins where they do.
-        (shadow, offset) = (home, 0);
-        own.FirstElement = 0;
-    }
+    offset: u64,
+) -> Option<D3D12_SHADER_RESOURCE_VIEW_DESC> {
     // A structured view as a raw view of the same bytes (see `raw_window`).
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
     let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
-        .then(|| raw_window(offset, structured.FirstElement, structured.NumElements, structured.StructureByteStride))
+        .then(|| {
+            raw_window(
+                offset,
+                structured.FirstElement,
+                structured.NumElements,
+                structured.StructureByteStride,
+            )
+        })
         .flatten();
     if let Some((first, count)) = window {
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -3939,16 +4025,246 @@ fn buffer_srv(
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     if window.is_none() {
         if element == 0 || offset % element != 0 {
-            once!(
-                offset,
-                element,
-                "buffer view not on an element of its host copy"
-            );
             return None;
         }
-        buffer.FirstElement += offset / element;
+        buffer.FirstElement = buffer.FirstElement.checked_add(offset / element)?;
     }
-    let (first, count, stride) = (buffer.FirstElement, buffer.NumElements, buffer.StructureByteStride);
+    Some(desc)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SharedSrvRejection {
+    Unsupported,
+    Incomplete,
+    Alignment,
+}
+
+fn srv_logical_range(
+    address: u64,
+    width: u64,
+    desc: &D3D12_SHADER_RESOURCE_VIEW_DESC,
+) -> Result<(u64, u64), SharedSrvRejection> {
+    if !view_extent() || width <= 1 || desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER {
+        return Err(SharedSrvRejection::Unsupported);
+    }
+    // SAFETY: the dimension selects the buffer member.
+    let own = unsafe { desc.Anonymous.Buffer };
+    let unit = element_size(desc);
+    if unit == 0 || own.NumElements == 0 || own.Flags.0 & !D3D12_BUFFER_SRV_FLAG_RAW.0 != 0 {
+        return Err(SharedSrvRejection::Unsupported);
+    }
+    let from = own
+        .FirstElement
+        .checked_mul(unit)
+        .ok_or(SharedSrvRejection::Incomplete)?;
+    let len = u64::from(own.NumElements)
+        .checked_mul(unit)
+        .ok_or(SharedSrvRejection::Incomplete)?;
+    if from.checked_add(len).is_none_or(|end| end > width) {
+        return Err(SharedSrvRejection::Incomplete);
+    }
+    let begin = address.checked_add(from).ok_or(SharedSrvRejection::Incomplete)?;
+    begin.checked_add(len).ok_or(SharedSrvRejection::Incomplete)?;
+    Ok((begin, len))
+}
+
+/// Validate the native representation the original window would use and
+/// the one the containing backing would use, before borrowing either.
+fn shared_srv_layout(
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    address: u64,
+    logical: (u64, u64),
+    nominal: (u64, u64),
+    physical: (u64, u64),
+) -> Result<D3D12_SHADER_RESOURCE_VIEW_DESC, SharedSrvRejection> {
+    // SAFETY: callers obtained a bounded buffer range from this SRV.
+    let original = unsafe { desc.Anonymous.Buffer };
+    let for_span = |(start, width): (u64, u64)| {
+        let view_offset = logical.0.checked_sub(start).ok_or(SharedSrvRejection::Incomplete)?;
+        if view_offset
+            .checked_add(logical.1)
+            .is_none_or(|end| end > width)
+        {
+            return Err(SharedSrvRejection::Incomplete);
+        }
+        let offset = address.checked_sub(start).ok_or(SharedSrvRejection::Incomplete)?;
+        let raw = original.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+        if view_bytes()
+            && off_elements(
+                view_offset,
+                original.StructureByteStride,
+                raw,
+                element_size(&desc),
+            )
+        {
+            return Err(SharedSrvRejection::Alignment);
+        }
+        let native = srv_with_offset(desc, offset).ok_or(SharedSrvRejection::Alignment)?;
+        // SAFETY: still a buffer SRV.
+        let b = unsafe { native.Anonymous.Buffer };
+        let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+        if raw && !b.FirstElement.is_multiple_of(4) {
+            return Err(SharedSrvRejection::Alignment);
+        }
+        if !buffer_view_ok(
+            native.Format,
+            b.FirstElement,
+            b.NumElements,
+            b.StructureByteStride,
+            raw,
+            width,
+        ) {
+            return Err(SharedSrvRejection::Unsupported);
+        }
+        Ok(native)
+    };
+    let old = for_span(nominal)?;
+    let new = for_span(physical)?;
+    // SAFETY: both layouts were validated as buffer SRVs.
+    let (before, after) = unsafe { (old.Anonymous.Buffer, new.Anonymous.Buffer) };
+    if old.Format != new.Format
+        || before.NumElements != after.NumElements
+        || before.Flags != after.Flags
+        || before.StructureByteStride != after.StructureByteStride
+    {
+        return Err(SharedSrvRejection::Alignment);
+    }
+    Ok(new)
+}
+
+fn write_buffer_srv(
+    device: &ID3D12Device,
+    shadow: &Shadow,
+    mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) {
+    // SAFETY: the native layout was validated as a buffer SRV.
+    let b = unsafe { desc.Anonymous.Buffer };
+    let (first, count, stride) = (b.FirstElement, b.NumElements, b.StructureByteStride);
+    let raw = b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+    let width = shadow.width();
+    // The console has no component mapping; one the host does not know is the default's.
+    if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    }
+    // SAFETY: a live buffer and a slot of our heap.
+    unsafe { device.CreateShaderResourceView(&shadow.buffer, Some(&desc), at) };
+    if let Some(twin) = twin {
+        let window = twin_window(desc.Format, first, count, stride, raw, width);
+        if let Some((first, count, by)) = window {
+            desc.Format = DXGI_FORMAT_R32_TYPELESS;
+            desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                FirstElement: first,
+                NumElements: count,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            };
+            // SAFETY: a live buffer and a slot of our heap.
+            let start = unsafe {
+                device.CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
+                shadow.buffer.GetGPUVirtualAddress() + first * 4
+            };
+            if by > 0
+                && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr)
+                    && move_raw(twin, start, count.saturating_mul(4), by))
+            {
+                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                null_buffer_view(twin);
+            }
+        } else {
+            null_buffer_view(twin);
+        }
+    }
+}
+
+fn buffer_srv(
+    address: u64,
+    len: u64,
+    desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+) -> Option<Kept> {
+    buffer_srv_on(
+        &host()?.device,
+        address,
+        len,
+        desc,
+        at,
+        twin,
+        descriptor_srv_reuse_enabled(),
+    )
+}
+
+fn buffer_srv_on(
+    device: &ID3D12Device,
+    address: u64,
+    len: u64,
+    mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    reuse: bool,
+) -> Option<Kept> {
+    let logical = reuse.then(|| srv_logical_range(address, len, &desc).ok()).flatten();
+    let check = |nominal, backing: &Shadow| {
+        logical.is_some_and(|range| {
+            shared_srv_layout(desc, address, range, nominal, backing.span()).is_ok()
+        })
+    };
+    let (mut shadow, reused) = if logical.is_some() {
+        crate::shadow::find_descriptor_srv(address, len, &check)?
+    } else {
+        (crate::shadow::find(address, len)?, None)
+    };
+    if let Some(nominal) = reused {
+        let logical = logical?;
+        // The lookup checked both spans. Use the same fixed grid and
+        // physical geometry to emit the already validated native view.
+        let desc = shared_srv_layout(desc, address, logical, nominal, shadow.span()).ok()?;
+        write_buffer_srv(device, &shadow, desc, at, twin);
+        return Some(Some(RetainedView::SharedSrv(Arc::new(SharedSrv {
+            shadow,
+            address: logical.0,
+            len: logical.1,
+        }))));
+    }
+    let mut offset = shadow.offset(address);
+    let unit = element_size(&desc);
+    // SAFETY: a buffer view's union member.
+    let own = unsafe { &mut desc.Anonymous.Buffer };
+    let start = address + own.FirstElement * unit;
+    let kind = (
+        own.StructureByteStride,
+        own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0,
+        desc.Format.0 as u32,
+    );
+    let home = view_home(
+        shadow.clone(),
+        start,
+        u64::from(own.NumElements) * unit,
+        kind,
+    );
+    if !std::sync::Arc::ptr_eq(&home, &shadow) {
+        // Its own bytes: it begins where they do.
+        (shadow, offset) = (home, 0);
+        own.FirstElement = 0;
+    }
+    let Some(native) = srv_with_offset(desc, offset) else {
+        once!(
+            offset,
+            element = element_size(&desc),
+            "buffer view not on an element of its host copy"
+        );
+        return None;
+    };
+    desc = native;
+    // SAFETY: this layout belongs to a buffer SRV.
+    let buffer = unsafe { desc.Anonymous.Buffer };
+    let (first, count, stride) = (
+        buffer.FirstElement,
+        buffer.NumElements,
+        buffer.StructureByteStride,
+    );
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     let width = shadow.width();
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
@@ -3964,43 +4280,9 @@ fn buffer_srv(
         );
         return None;
     }
-    // The console has no component mapping; one the host does not know is the default's.
-    if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
-        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    }
-    let host = host()?;
-    // SAFETY: a live buffer and a slot of our heap.
-    unsafe {
-        host.device
-            .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
-    };
-    if let Some(twin) = twin {
-        let window = twin_window(desc.Format, first, count, stride, raw, width);
-        if let Some((first, count, by)) = window {
-            desc.Format = DXGI_FORMAT_R32_TYPELESS;
-            desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
-                FirstElement: first,
-                NumElements: count,
-                StructureByteStride: 0,
-                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-            };
-            // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
-                host.device
-                    .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
-            }
-        } else {
-            null_buffer_view(twin);
-        }
-    }
-    Some(Some(shadow.buffer.clone()))
+    write_buffer_srv(device, &shadow, desc, at, twin);
+    Some(Some(RetainedView::Resource(shadow.buffer.clone())))
 }
-
 /// An unordered access view of title buffer memory at `address` (`len`
 /// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
 /// written by shaders (upload memory).
@@ -4122,7 +4404,7 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    Some(Some(RetainedView::Resource(shadow.buffer.clone())))
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -4344,7 +4626,8 @@ fn make_twinned(
                 // Renderer port 5: shaders read constant buffers as raw bytes
                 // through the twin; a constant buffer view there would be read
                 // raw, with no end on AMD.
-                return constant_twinned(&shadow.buffer, gpu, size, at, twin).then(|| Some(shadow.buffer.clone()));
+                return constant_twinned(&shadow.buffer, gpu, size, at, twin)
+                    .then(|| Some(RetainedView::Resource(shadow.buffer.clone())));
             }
             if gpu % 256 != 0 {
                 once!(
@@ -4364,7 +4647,7 @@ fn make_twinned(
                     device.CreateConstantBufferView(Some(&desc), twin);
                 }
             }
-            Some(Some(shadow.buffer.clone()))
+            Some(Some(RetainedView::Resource(shadow.buffer.clone())))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -4440,7 +4723,7 @@ fn make_twinned(
                         at,
                     )
                 };
-                Some(Some(texture.clone()))
+                Some(Some(RetainedView::Resource(texture.clone())))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
@@ -4502,7 +4785,7 @@ fn make_twinned(
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            Some(Some(RetainedView::Resource(texture.clone())))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -4842,6 +5125,344 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
                 out.push(first + (b * AT_A_TIME + n) as u32);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod descriptor_srv_reuse_tests {
+    use super::*;
+
+    const CELL: u64 = 4 << 20;
+
+    fn srv(
+        format: DXGI_FORMAT,
+        first: u64,
+        count: u32,
+        stride: u32,
+        raw: bool,
+    ) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first,
+                    NumElements: count,
+                    StructureByteStride: stride,
+                    Flags: if raw {
+                        D3D12_BUFFER_SRV_FLAG_RAW
+                    } else {
+                        D3D12_BUFFER_SRV_FLAG_NONE
+                    },
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn shared_srv_preserves_typed_structured_and_raw_view_geometry() {
+        for (desc, at, physical, expected_first, expected_stride) in [
+            (
+                srv(DXGI_FORMAT_R32_UINT, 3, 5, 0, false),
+                CELL + 32,
+                (0, 2 * CELL),
+                CELL / 4 + 11,
+                0,
+            ),
+            (
+                srv(DXGI_FORMAT_UNKNOWN, 2, 5, 20, false),
+                CELL + 20,
+                (CELL, 2 * CELL),
+                3,
+                20,
+            ),
+            (
+                srv(DXGI_FORMAT_R32_TYPELESS, 4, 5, 0, true),
+                CELL + 32,
+                (0, 2 * CELL),
+                CELL / 4 + 12,
+                0,
+            ),
+        ] {
+            let logical = srv_logical_range(at, 1024, &desc).ok().unwrap();
+            let native = shared_srv_layout(desc, at, logical, (CELL, CELL), physical)
+                .ok()
+                .unwrap();
+            // SAFETY: the layouts describe buffer SRVs.
+            let (before, after) = unsafe { (desc.Anonymous.Buffer, native.Anonymous.Buffer) };
+            assert_eq!(native.Format, desc.Format);
+            assert_eq!(after.FirstElement, expected_first);
+            assert_eq!(after.NumElements, before.NumElements);
+            assert_eq!(after.StructureByteStride, expected_stride);
+            assert_eq!(after.Flags, before.Flags);
+            assert_eq!(
+                physical.0 + after.FirstElement * element_size(&native),
+                logical.0
+            );
+        }
+    }
+
+    #[test]
+    fn shared_srv_rejects_misalignment_incomplete_and_unsupported_views() {
+        let typed = srv(DXGI_FORMAT_R32G32B32_FLOAT, 1, 10, 0, false);
+        let range = srv_logical_range(CELL, 1024, &typed).ok().unwrap();
+        assert!(matches!(
+            shared_srv_layout(typed, CELL, range, (CELL, CELL), (0, 2 * CELL)),
+            Err(SharedSrvRejection::Alignment)
+        ));
+        let raw = srv(DXGI_FORMAT_R32_TYPELESS, 0, 32, 0, true);
+        let at = CELL + 128;
+        let range = srv_logical_range(at, 1024, &raw).ok().unwrap();
+        assert!(matches!(
+            shared_srv_layout(raw, at, range, (CELL, CELL), (0, CELL + 192)),
+            Err(SharedSrvRejection::Incomplete)
+        ));
+        assert!(matches!(
+            srv_logical_range(at, 64, &raw),
+            Err(SharedSrvRejection::Incomplete)
+        ));
+        let invalid = srv(DXGI_FORMAT_R32_UINT, 0, 0, 0, false);
+        assert!(matches!(
+            srv_logical_range(at, 1024, &invalid),
+            Err(SharedSrvRejection::Unsupported)
+        ));
+    }
+
+    fn read_shared_srvs(device: &ID3D12Device, heap: &ID3D12DescriptorHeap) -> [u32; 6] {
+        use windows::core::{Interface, s};
+        const SHADER: &str = r#"
+            Buffer<uint> typed : register(t0);
+            ByteAddressBuffer raw : register(t1);
+            RWByteAddressBuffer result : register(u0);
+            [RootSignature("DescriptorTable(SRV(t0, numDescriptors=2)), UAV(u0)")]
+            [numthreads(1, 1, 1)]
+            void main() {
+                result.Store(0, typed[0]);
+                result.Store(4, typed[4]);
+                result.Store(8, typed[5]);
+                result.Store(12, raw.Load(0));
+                result.Store(16, raw.Load(28));
+                result.Store(20, raw.Load(32));
+            }
+        "#;
+        let shader = crate::host::compile(SHADER, s!("main"), s!("cs_5_1")).unwrap();
+        // SAFETY: the two SRVs and all objects remain alive through the fence.
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &shader).unwrap();
+            let pipeline: ID3D12PipelineState = device.CreateComputePipelineState(
+                &D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: shader.as_ptr().cast(),
+                        BytecodeLength: shader.len(),
+                    },
+                    ..Default::default()
+                }
+            ).unwrap();
+            // The pipeline descriptor borrows the root signature.
+            let queue: ID3D12CommandQueue = device.CreateCommandQueue(
+                &D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() }
+            ).unwrap();
+            let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(
+                D3D12_COMMAND_LIST_TYPE_DIRECT
+            ).unwrap();
+            let list: ID3D12GraphicsCommandList = device.CreateCommandList(
+                0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, &pipeline
+            ).unwrap();
+            let buffer = |heap_type, state, flags| {
+                let mut resource = None;
+                device.CreateCommittedResource::<ID3D12Resource>(
+                    &D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: 24,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: flags,
+                        ..Default::default()
+                    },
+                    state, None, &mut resource,
+                ).unwrap();
+                resource.unwrap()
+            };
+            let output = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            let readback = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_FLAG_NONE);
+            list.SetComputeRootSignature(&root);
+            list.SetDescriptorHeaps(&[Some(heap.clone())]);
+            list.SetComputeRootDescriptorTable(0, heap.GetGPUDescriptorHandleForHeapStart());
+            list.SetComputeRootUnorderedAccessView(1, output.GetGPUVirtualAddress());
+            list.Dispatch(1, 1, 1);
+            list.ResourceBarrier(&[crate::host::transition(
+                &output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyResource(&readback, &output);
+            list.Close().unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            queue.Signal(&fence, 1).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while fence.GetCompletedValue() == 0 {
+                assert!(std::time::Instant::now() < deadline, "WARP readback timed out");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            device.GetDeviceRemovedReason().unwrap();
+            let mut data = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut data)).unwrap();
+            let words = data.cast::<[u32; 6]>().read_unaligned();
+            readback.Unmap(0, None);
+            words
+        }
+    }
+
+    #[test]
+    fn shared_srv_warp_native_slots_keep_the_exact_backing_after_overwrite() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+
+        let adapter = crate::host::warp_adapter().expect("software DXGI adapter");
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: create a dedicated software device and its test heap.
+        let (device, heap, cpu, step) = unsafe {
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let heap: ID3D12DescriptorHeap = device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 3,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            let cpu = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let step = device
+                .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
+                as usize;
+            (device, heap, cpu, step)
+        };
+        let at = |i| D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: cpu + i * step,
+        };
+        let mut title = vec![0u8; (4 * CELL) as usize];
+        let origin = title.as_mut_ptr() as u64;
+        let base = origin.next_multiple_of(CELL);
+        let make_backing = |start, width| {
+            let mut buffer: Option<ID3D12Resource> = None;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: create and map a WARP buffer with the shared L0 layout.
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_CUSTOM,
+                            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: width,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COMMON,
+                        None,
+                        &mut buffer,
+                    )
+                    .unwrap();
+                let buffer = buffer.unwrap();
+                buffer.Map(0, None, Some(&mut data)).unwrap();
+                crate::shadow::test_loose_backing(buffer, data.cast(), start, width)
+            }
+        };
+        let wide = make_backing(base, 2 * CELL);
+        let narrow = make_backing(base + CELL, CELL);
+        let weak = Arc::downgrade(&wide);
+        let written = make_backing(base + CELL, 2 * CELL);
+        crate::shadow::test_mark_written(&written);
+        let address = base + CELL + 128;
+        let typed = srv(DXGI_FORMAT_R32_UINT, 3, 5, 0, false);
+        let raw = srv(DXGI_FORMAT_R32_TYPELESS, 4, 8, 0, true);
+        let slots = KeptSlots::new(3, true);
+        let seeds = [wide, written];
+        crate::shadow::with_test_loose(&seeds, || {
+            for (index, desc) in [(0, typed), (1, raw)] {
+                let view =
+                    buffer_srv_on(&device, address, 1024, desc, at(index as usize), None, true)
+                        .unwrap();
+                assert!(
+                    matches!(view, Some(RetainedView::SharedSrv(ref bound)) if Arc::ptr_eq(&bound.shadow, &seeds[0]))
+                );
+                slots.replace(index, view.map(Cow::Owned));
+            }
+        });
+        drop(seeds);
+        {
+            let typed = slots.shared_srv(0).unwrap();
+            let raw = slots.shared_srv(1).unwrap();
+            let first = (typed.address - origin) as usize;
+            for (i, chunk) in title[first..first + 48].chunks_exact_mut(4).enumerate() {
+                chunk.copy_from_slice(&(101 + i as u32).to_le_bytes());
+            }
+            assert_eq!(typed.shadow.update(typed.address as usize, typed.len as usize), typed.len as usize);
+            assert_eq!(raw.shadow.update(raw.address as usize, raw.len as usize), raw.len as usize);
+            assert_eq!(read_shared_srvs(&device, &heap), [101, 105, 0, 102, 109, 0]);
+        }
+        let replacement = crate::shadow::with_test_loose(&[narrow.clone()], || {
+            for reuse in [false, true] {
+                let native =
+                    buffer_srv_on(&device, address, 1024, raw, at(2), None, reuse).unwrap();
+                assert!(
+                    matches!(native, Some(RetainedView::Resource(ref r)) if same_resource(Some(r), Some(&narrow.buffer)))
+                );
+            }
+            buffer_srv_on(&device, address, 1024, raw, at(0), None, true).unwrap()
+        });
+        let bound = slots.shared_srv(0).unwrap();
+        assert_eq!((bound.address, bound.len), (address + 12, 20));
+        assert_eq!(bound.shadow.offset(bound.address), CELL + 140);
+        let in_title = (bound.address - origin) as usize;
+        title[in_title..in_title + 20].fill(42);
+        assert_eq!(bound.shadow.update(bound.address as usize, 20), 20);
+        // SAFETY: this is a live mapped buffer, and the view's range fits.
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            bound.shadow.buffer.Map(0, None, Some(&mut mapped)).unwrap();
+            let data = mapped.cast::<u8>().add((CELL + 140) as usize);
+            assert_eq!(std::slice::from_raw_parts(data, 20), &[42; 20]);
+            bound.shadow.buffer.Unmap(0, None);
+        }
+        drop(bound);
+        let overwritten = slots.replace(0, replacement.map(Cow::Owned));
+        assert!(slots.shared_srv(0).is_none());
+        assert!(matches!(overwritten, Some(RetainedView::SharedSrv(_))));
+        assert!(Arc::ptr_eq(
+            &slots.shared_srv(1).unwrap().shadow,
+            &weak.upgrade().unwrap()
+        ));
+        drop(slots.replace(1, None));
+        assert!(
+            weak.upgrade().is_some(),
+            "old slot payload remains live until retirement"
+        );
+        drop(overwritten);
+        assert!(weak.upgrade().is_none());
+        // SAFETY: live WARP device; no native descriptor creation removed it.
+        unsafe { device.GetDeviceRemovedReason().unwrap() };
+        drop(heap);
     }
 }
 
@@ -5509,7 +6130,7 @@ mod tests {
         let width = |v: &View| {
             let made = make(v, at).expect("a view").expect("a buffer");
             // SAFETY: a live buffer.
-            unsafe { made.GetDesc() }.Width
+            unsafe { made.resource().GetDesc() }.Width
         };
         for (off, raw, len) in [(8, true, 128u64), (8, false, 4 * 456)] {
             let v = view(start + off, raw);

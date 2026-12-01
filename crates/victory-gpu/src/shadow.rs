@@ -4898,7 +4898,25 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup(address, len, false, None)
+}
+
+type SrvCompatibility<'a> = dyn Fn((u64, u64), &Shadow) -> bool + 'a;
+
+struct DescriptorSrv<'a> {
+    compatible: &'a SrvCompatibility<'a>,
+    nominal: std::cell::Cell<Option<(u64, u64)>>,
+}
+
+/// A persistent native SRV must retain the exact shadow returned here.
+pub(crate) fn find_descriptor_srv(
+    address: u64,
+    len: u64,
+    compatible: &SrvCompatibility<'_>,
+) -> Option<(Arc<Shadow>, Option<(u64, u64)>)> {
+    let request = DescriptorSrv { compatible, nominal: std::cell::Cell::new(None) };
+    let shadow = lookup(address, len, false, Some(&request))?;
+    Some((shadow, request.nominal.get()))
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -4923,7 +4941,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup(address, len, true, None)
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
@@ -4932,7 +4950,12 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
-fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+fn lookup(
+    address: u64,
+    len: u64,
+    any: bool,
+    descriptor: Option<&DescriptorSrv<'_>>,
+) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -4952,7 +4975,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return loose(address, end, len <= 1, any, descriptor);
             }
         }
     }
@@ -4965,7 +4988,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return loose(address, end, len <= 1, any, descriptor);
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -5238,7 +5261,93 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
 /// Copies of title memory outside buffers, by (start, length).
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
-fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+#[cfg(test)]
+pub(crate) fn test_loose_backing(
+    buffer: ID3D12Resource,
+    data: *mut u8,
+    start: u64,
+    len: u64,
+) -> Arc<Shadow> {
+    // SAFETY: the test just created and mapped this resource.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.window = true;
+    shadow.watched.store(NOT_WATCHED, Ordering::Relaxed);
+    Arc::new(shadow)
+}
+
+#[cfg(test)]
+pub(crate) fn test_mark_written(shadow: &Shadow) {
+    shadow.written.store(true, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_loose<T>(backings: &[Arc<Shadow>], run: impl FnOnce() -> T) -> T {
+    struct RemoveKeys(Vec<(u64, u64)>);
+    impl Drop for RemoveKeys {
+        fn drop(&mut self) {
+            let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+            for key in &self.0 {
+                map.remove(key);
+            }
+        }
+    }
+
+    let mut cleanup = RemoveKeys(Vec::new());
+    {
+        let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        for backing in backings {
+            let key = backing.span();
+            assert!(!map.contains_key(&key));
+            map.insert(key, backing.clone());
+            cleanup.0.push(key);
+        }
+    }
+    run()
+}
+
+fn descriptor_covering<'a>(
+    map: &'a BTreeMap<(u64, u64), Arc<Shadow>>,
+    nominal @ (start, len): (u64, u64),
+    descriptor: &DescriptorSrv<'_>,
+) -> Option<&'a Arc<Shadow>> {
+    let end = start.checked_add(len)?;
+    // The normal key already missed. Keep the original bounded search of
+    // this cell and the preceding cell, and prefer the smallest covering one.
+    let mut best = None;
+    for (&(base, width), backing) in map.range((start.saturating_sub(WINDOW), 0)..=(start, u64::MAX)) {
+        if base.checked_add(width).is_none_or(|stop| stop < end)
+            || backing.in_place()
+            || backing.card.is_some()
+            || backing.mapped
+            || backing.written()
+            || !(descriptor.compatible)(nominal, backing)
+        {
+            continue;
+        }
+        if best.is_none_or(|(previous, _)| width <= previous) {
+            best = Some((width, backing));
+        }
+    }
+    let (_, backing) = best?;
+    descriptor.nominal.set(Some(nominal));
+    Some(backing)
+}
+
+fn loose(
+    address: u64,
+    end: u64,
+    unsized_ask: bool,
+    any: bool,
+    descriptor: Option<&DescriptorSrv<'_>>,
+) -> Option<Arc<Shadow>> {
+    let descriptor = descriptor.filter(|_| {
+        !unsized_ask && !fine() && crate::inplace::level() == 0
+            && window_mapped_most() == 0 && window_card_most() == 0 && !(windows_own() && cards())
+    });
+    if descriptor.is_some() {
+        end.checked_next_multiple_of(WINDOW)?;
+    }
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
@@ -5261,7 +5370,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // The window is there already (nearly always): readers share the lock.
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(shadow) = map.get(&named) {
+        if let Some(shadow) = map.get(&named).or_else(|| {
+            descriptor.and_then(|descriptor| descriptor_covering(&map, named, descriptor))
+        }) {
             note(shadow);
             return Some(shadow.clone());
         }
@@ -5279,7 +5390,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     } else {
         named
     };
-    if let Some(shadow) = map.get(&(start, len)) {
+    if let Some(shadow) = map.get(&(start, len)).or_else(|| {
+        descriptor.and_then(|descriptor| descriptor_covering(&map, named, descriptor))
+    }) {
         note(shadow);
         return Some(shadow.clone());
     }

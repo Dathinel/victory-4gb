@@ -904,6 +904,58 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     });
 }
 
+/// Optional maximum texture dimension (`VICTORY_TEXTURE_MAX_DIM`, e.g. `512`
+/// or `1024`; off when unset or `0`) for BC-compressed placed world textures.
+pub(crate) fn max_dim() -> Option<u32> {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("VICTORY_TEXTURE_MAX_DIM")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .map(|v| v.max(64));
+        if let Some(max_dim) = cap {
+            tracing::warn!(max_dim, "BC world texture mip cap active (VICTORY_TEXTURE_MAX_DIM)");
+        }
+        cap
+    })
+}
+
+/// Optional tighter maximum dimension (`VICTORY_TEXTURE_MAX_DIM_AUX`, e.g. `256`)
+/// for BC4/BC5 auxiliary material maps (normal, roughness, AO, masks) while
+/// keeping BC1/BC3/BC7 color/albedo textures sharp at `VICTORY_TEXTURE_MAX_DIM`.
+pub(crate) fn max_dim_aux() -> Option<u32> {
+    static CAP: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = std::env::var("VICTORY_TEXTURE_MAX_DIM_AUX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .map(|v| v.max(64));
+        if let Some(max_dim_aux) = cap {
+            tracing::warn!(max_dim_aux, "BC4/BC5 normal/mask mip cap active (VICTORY_TEXTURE_MAX_DIM_AUX)");
+        }
+        cap
+    })
+}
+
+/// Lowest mip index whose largest dimension is `<= cap`.
+pub(crate) fn capped_first_mip(width: u32, height: u32, levels: usize, cap: u32) -> usize {
+    let largest = width.max(height);
+    (0..levels.min(32))
+        .find(|&level| (largest >> level).max(1) <= cap)
+        .unwrap_or_else(|| levels.saturating_sub(1))
+}
+
+#[cfg(test)]
+#[test]
+fn a_cap_picks_the_first_level_that_fits() {
+    assert_eq!(capped_first_mip(4096, 4096, 13, 512), 3);
+    assert_eq!(capped_first_mip(2048, 512, 12, 512), 2);
+    assert_eq!(capped_first_mip(512, 512, 10, 512), 0);
+    assert_eq!(capped_first_mip(4096, 4096, 2, 512), 1);
+}
+
 fn record_upload(
     list: &HostList,
     resource: This,

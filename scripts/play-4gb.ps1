@@ -89,6 +89,11 @@ $set = [ordered]@{
     VICTORY_INDIRECT_WINDOW   = '1'
     VICTORY_INDIRECT_BATCH    = '2'
     VICTORY_NAN_SCRUB         = '1'
+    # Renderer port 6 (measured +4.2 ms on the RTX 3050 4 GB): guards' lock shared.
+    VICTORY_PORT_GUARD        = '1'
+    # cool_fox bb070ded0: leave 1 GiB (not 3) of the 4 GB budget reserved for render targets,
+    # so the texture queue stops evicting at 5 s. Off unless set; here it is set.
+    VICTORY_CARD_ROOM_FOR_TARGETS_MB = '1024'
     # The title ends itself when its main loop has not ticked for 30 s, as while its first frames
     # wait for their pipelines on a cold shader cache (a crash in the first cutscene); with bit 0 of
     # title+0x71b6330 kept set its watchdog starts over (build 1.0.2.1).

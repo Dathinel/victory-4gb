@@ -63,6 +63,9 @@
 //! `VICTORY_AMBIENT_SLOTS=152,160,...`: the places in its table of the
 //! images the resolve's light is raised in (176 alone when unset; it writes
 //! six such, at 152, 160, 168, 176, 184 and 200).
+//! `VICTORY_AMBIENT_DUAL=1` tries the second pair of light images in
+//! the captured Series S layout. Only for estimated lighting, and only
+//! when no custom slot list is set. Both targets share one depth gather.
 
 use std::sync::atomic::AtomicU32;
 use std::sync::{Mutex, OnceLock};
@@ -131,6 +134,49 @@ fn slots(set: &str) -> Vec<u32> {
 pub(crate) fn light_slots() -> &'static [u32] {
     static SLOTS: OnceLock<Vec<u32>> = OnceLock::new();
     SLOTS.get_or_init(|| slots(&std::env::var("VICTORY_AMBIENT_SLOTS").unwrap_or_default()))
+}
+
+fn dual_enabled(value: Option<&str>, custom: bool, mode: Set) -> bool {
+    value == Some("1") && !custom && matches!(mode, Set::Estimate(_))
+}
+
+pub(crate) fn dual_resolve() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        dual_enabled(
+            std::env::var("VICTORY_AMBIENT_DUAL").ok().as_deref(),
+            std::env::var_os("VICTORY_AMBIENT_SLOTS").is_some(),
+            set(),
+        )
+    })
+}
+
+/// Only a single full-size, single-sample R32_UINT UAV at mip and plane zero.
+/// The other pair with render-target access has more writers and is excluded.
+pub(crate) fn resolve_uav(
+    image: &D3D12_RESOURCE_DESC,
+    view: Option<&[u32; 10]>,
+    size: (u64, u32),
+) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+    image.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && image.DepthOrArraySize == 1
+        && image.MipLevels == 1
+        && image.SampleDesc.Count == 1
+        && image.Format == DXGI_FORMAT_R32_UINT
+        && image.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        && size.0 != 0 && size.1 != 0 && size == (image.Width, image.Height)
+        && view.is_none_or(|v| {
+            v[0] == DXGI_FORMAT_R32_UINT.0 as u32
+                && v[1] == D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32
+                && v[2] == 0 && v[3] == 0
+        })
+}
+
+/// Two pairs of slots in the same resolve. Check both the title objects
+/// and their host copies. The two outputs must be distinct in both.
+pub(crate) fn resolve_pairs([a, b, c, d]: [(usize, usize); 4]) -> bool {
+    a == b && c == d && a.0 != c.0 && a.1 != c.1 && ![a.0, a.1, c.0, c.1].contains(&0)
 }
 
 /// `VICTORY_SKIN_FILL=1`: skin's probe images get the stand-in's light.
@@ -672,6 +718,8 @@ static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 pub(crate) struct Views {
     /// The image the title's program just wrote.
     pub(crate) image: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Another UAV of this very resolve, using the same depth and dimensions.
+    pub(crate) second: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The scene's depth, for [`Role::Resolve`].
     pub(crate) depth: Option<D3D12_GPU_DESCRIPTOR_HANDLE>,
     /// The size of the image, and how many slices it has.
@@ -757,6 +805,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                     run(&pass.gather, 20, 45, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                if let Some(second) = views.second && constant == 0.0 {
+                    // run ends with a UAV barrier. Only the output changes.
+                    // The depth SRV, cells and gathered points are still bound.
+                    l.SetComputeRootDescriptorTable(2, second);
+                    run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                }
             }
         }
     }
@@ -966,6 +1020,69 @@ mod tests {
         assert_eq!(multiple("-1"), 0.0);
         assert_eq!(multiple("nan"), 0.0);
         assert_eq!(multiple(" 1.5 "), 1.5);
+    }
+
+    #[test]
+    fn dual_resolve_requires_an_opt_in_without_custom_slots() {
+        let estimated = Set::Estimate(0.8);
+        assert!(!dual_enabled(None, false, estimated));
+        assert!(!dual_enabled(Some("0"), false, estimated));
+        assert!(!dual_enabled(Some("yes"), false, estimated));
+        assert!(!dual_enabled(Some("1"), true, estimated));
+        assert!(!dual_enabled(Some("1"), false, Set::Off));
+        assert!(!dual_enabled(Some("1"), false, Set::Constant(1.0)));
+        assert!(dual_enabled(Some("1"), false, estimated));
+    }
+
+    #[test]
+    fn dual_resolve_requires_two_matching_pairs_with_distinct_backing() {
+        let (a, b) = ((11, 101), (12, 102));
+        assert!(resolve_pairs([a, a, b, b]));
+        assert!(!resolve_pairs([a, a, b, a]));
+        assert!(!resolve_pairs([a, (11, 103), b, b]));
+        assert!(!resolve_pairs([a, a, (12, 101), (12, 101)]));
+        assert!(!resolve_pairs([a, a, (11, 102), (11, 102)]));
+        assert!(!resolve_pairs([a, a, (0, 0), (0, 0)]));
+    }
+
+    #[test]
+    fn dual_resolve_rejects_other_sizes_formats_layers_and_views() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_SAMPLE_DESC};
+        let size = (640, 360);
+        let image = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: size.0,
+            Height: size.1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Format: DXGI_FORMAT_R32_UINT,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let view = [42, 4, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(resolve_uav(&image, Some(&view), size));
+        assert!(resolve_uav(&image, None, size));
+        for (field, value) in [(0, 41), (1, 5), (2, 1), (3, 1)] {
+            let mut other = view;
+            other[field] = value;
+            assert!(!resolve_uav(&image, Some(&other), size));
+        }
+        for other in [
+            D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..image },
+            D3D12_RESOURCE_DESC { DepthOrArraySize: 2, ..image },
+            D3D12_RESOURCE_DESC { Width: 320, ..image },
+            D3D12_RESOURCE_DESC { Height: 180, ..image },
+            D3D12_RESOURCE_DESC { MipLevels: 2, ..image },
+            D3D12_RESOURCE_DESC { Format: Default::default(), ..image },
+            D3D12_RESOURCE_DESC {
+                Flags: image.Flags | D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..image
+            },
+            D3D12_RESOURCE_DESC { SampleDesc: DXGI_SAMPLE_DESC { Count: 4, Quality: 0 }, ..image },
+        ] {
+            assert!(!resolve_uav(&other, Some(&view), size));
+        }
     }
 
     #[test]

@@ -3757,6 +3757,7 @@ impl State {
             once!(?role, "no stand-in for the indirect light: missing image UAV");
             return false;
         };
+        let mut flat_depth = false;
         let depth = match role {
             Role::Resolve => {
                 let Some((seen, depth, _)) = entry(ResourceType::Srv, DEPTH) else {
@@ -3767,6 +3768,8 @@ impl State {
                     once!(?role, "no stand-in for the indirect light: depth dimensions differ");
                     return false;
                 }
+                flat_depth = seen.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && seen.DepthOrArraySize == 1 && seen.SampleDesc.Count == 1;
                 Some(depth)
             }
             Role::Radiance | Role::Air | Role::March => None,
@@ -3778,8 +3781,67 @@ impl State {
             once!(?role, format = of.Format.0, "no stand-in for the indirect light: another image");
             return false;
         }
+        // The captured Series S resolve binds two distinct full-size UAVs
+        // twice each. Require the actual live bindings on this dispatch.
+        // A matching format or table offset alone is not enough.
+        use crate::ambient::{LIGHT, resolve_pairs, resolve_uav};
+        let dual = role == Role::Resolve && at == LIGHT && crate::ambient::dual_resolve();
+        let companion = || {
+            if !dual || !flat_depth {
+                return None;
+            }
+            let slot = LIGHT.0;
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let snapshot = self.ambient_tables.iter().find(|m| m.0 == slot);
+            let start = snapshot
+                .map_or_else(|| self.user_value(true, slot, RootType::Table, 0), |m| m.1);
+            if !start.is_multiple_of(32) {
+                return None;
+            }
+            let bound = |offset: u32| {
+                t.used.iter().find(|u| {
+                    u.kind == ResourceType::Uav && u.root == RootType::Table
+                        && (u.slot, u.table_offset_dwords) == (slot, offset)
+                })?;
+                let handle = table.checked_add(u64::from(offset) * 4)?;
+                let View::Unordered(r, 0, view) = crate::descriptor::view(handle)? else {
+                    return None;
+                };
+                let index = start.checked_add(offset * 4)? / 32;
+                // A list owns its dynamic snapshot. A live table also has
+                // to match the title record's current generation.
+                if snapshot.is_none() && !heap.texture_slot_made_from(index, handle) {
+                    return None;
+                }
+                let copy = crate::resource::made_copy(r as This)?;
+                if heap.shows(index, &copy.texture) != Some(true) {
+                    return None;
+                }
+                // SAFETY: copy holds this resource throughout the query.
+                let desc = unsafe { copy.texture.GetDesc() };
+                if !resolve_uav(&desc, view.as_ref(), (of.Width, of.Height)) {
+                    return None;
+                }
+                Some(((r, copy.texture.as_raw() as usize), heap.gpu_handle(index)))
+            };
+            let (a, primary) = bound(LIGHT.1)?;
+            let (b, _) = bound(184)?;
+            let (c, extra) = bound(160)?;
+            let (d, _) = bound(168)?;
+            if a.0 != _resource || image.ptr != primary.ptr || !resolve_pairs([a, b, c, d]) {
+                return None;
+            }
+            Some((extra, c.0))
+        };
+        let second = companion();
+        if dual && second.is_none() {
+            once!(?role, "VICTORY_AMBIENT_DUAL: the bound UAV pairs do not match");
+        }
         let ran = crate::ambient::after(list, role, &Views {
             image,
+            second: second.map(|s| s.0),
             depth,
             size: [of.Width as u32, of.Height],
             slices: u32::from(of.DepthOrArraySize),
@@ -3788,6 +3850,10 @@ impl State {
         if ran {
             crate::capture::note_target(_resource as This);
             list.note_op(|| format!("ambient {role:?} target={_resource:#x}"));
+            if let Some((_, other)) = second {
+                crate::capture::note_target(other as This);
+                list.note_op(|| format!("ambient Resolve target={other:#x} shared_gather=1"));
+            }
         }
         ran
     }

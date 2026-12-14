@@ -82,6 +82,7 @@
 
 mod bitcode;
 mod container;
+mod defrag_scan;
 #[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
@@ -413,15 +414,29 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
-/// Brings a console program into the form this host translates, where one differs from the
-/// program as the title has it: on a host of 32-lane waves the water light's tile lists take
-/// a slot a lane ([`water_tile_slots`]). [`translate`] does this itself; a caller that parses
-/// the container and calls [`emit`] calls this first. Returns whether the program changed.
+/// Effective host policy for the optional decal relocation scan. The stage,
+/// container and native program still have to pass their own checks.
+pub fn defrag_scan_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DEFRAG_SCAN").is_some_and(|v| v == "1"))
+        && defrag_scan::supported(lower::host_max_wave(), group_sync(), loop_limit())
+}
+
+/// Whether this container needs the alternate translation cache namespace.
+/// Use the very same outer filter as [`host_form`] before unpacking any code.
+pub fn defrag_scan_candidate(container: &[u8]) -> bool {
+    defrag_scan_enabled() && Container::parse(container).is_ok_and(|c| defrag_scan::candidate(&c))
+}
+
+/// Adapts known programs for a host of 32-lane waves before building the IR.
+/// [`translate`] does this itself. Callers of [`emit`] do this before building.
+/// Returns whether the program changed.
 pub fn host_form(c: &Container, native: &mut NativeProgram) -> bool {
-    lower::host_max_wave() == 32
+    (lower::host_max_wave() == 32
         && c.digest == water_tile_slots::CONTAINER
         && water_tile_slots::on()
-        && water_tile_slots::rewrite(native)
+        && water_tile_slots::rewrite(native))
+        || (defrag_scan_enabled() && defrag_scan::candidate(c) && defrag_scan::rewrite(native))
 }
 
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
@@ -442,8 +457,6 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    // The water light's tile lists on a host of 32-lane waves: a slot a lane
-    // ([`water_tile_slots`]), so no tile is lost between the two host waves of a group.
     host_form(&c, &mut native);
     let p = crate::spill::build(&native)?;
     // Structurisation first: tracing per-lane descriptors needs it (its
@@ -499,7 +512,10 @@ pub fn emit(
         // the same way last of all, each half-wave giving its own results
         // (approximate: a tile-wide result becomes two half-tile ones);
         // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
-        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        // The decal lists feed later atomic operations. Never fall back to
+        // approximate half-wave results for the replacement scan.
+        let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom")
+            || (defrag_scan_enabled() && defrag_scan::candidate(c) && defrag_scan::installed(native));
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {

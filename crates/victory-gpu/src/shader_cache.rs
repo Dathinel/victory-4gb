@@ -108,9 +108,21 @@ fn build() -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// What tells one set of translations from another ([`build`]).
+/// Keep all unrelated shader entries warm when the decal option changes.
+/// Preserve the full original key, including the other optimizer settings.
+fn with_defrag(key: [u8; 32], enabled: bool) -> [u8; 32] {
+    if !enabled {
+        return key;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&key);
+    hash.update(b"VICTORY_DEFRAG_SCAN=1");
+    *hash.finalize().as_bytes()
+}
+
+/// A manifest can include any program, including the decal scan.
 pub(crate) fn translation() -> [u8; 32] {
-    build()
+    with_defrag(build(), victory_shader::emit::defrag_scan_enabled())
 }
 
 /// Puts the translation of `container` into the cache before any title asks
@@ -130,7 +142,10 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => {
+            let key = with_defrag(build(), victory_shader::emit::defrag_scan_candidate(container));
+            cached(cache, &key, container, translate)
+        }
         None => translate(container),
     }
 }
@@ -393,6 +408,28 @@ mod tests {
                 shift: 5,
             }],
         }
+    }
+
+    #[test]
+    fn the_decal_variant_is_isolated_and_keeps_the_base_settings() {
+        let base = [7; 32];
+        assert_eq!(with_defrag(base, false), base);
+        assert_ne!(with_defrag(base, true), base);
+        assert_ne!(with_defrag(base, true), with_defrag([8; 32], true));
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let misses = AtomicU64::new(0);
+        for enabled in [false, true, true, false] {
+            let mut expected = shader();
+            expected.stage = HwStage::Cs;
+            expected.dxil.push(u8::from(enabled));
+            let actual = cached(&cache, &with_defrag(base, enabled), b"synthetic decal test", |_| {
+                misses.fetch_add(1, Ordering::Relaxed);
+                Ok(expected.clone())
+            });
+            assert_eq!(actual, Ok(expected));
+        }
+        assert_eq!(misses.load(Ordering::Relaxed), 2);
     }
 
     // build() caches process settings. Repeat launches against one cache directory.

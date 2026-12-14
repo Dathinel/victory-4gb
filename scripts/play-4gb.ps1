@@ -10,6 +10,9 @@
             (-LessFar) and no light through the sea (-NoWaterLight). For the most frames on 4 GB.
     medium  textures at 0.25, render scale 0.5, the sea's light on. The default, and the set the
             measurements are made with (it was called "low" before 30 November).
+    dathi   medium at 1280x720 with the 4 GB buffer and texture budgets, water and decal fixes,
+            shared ambient gather, direct packed light copies and one-second monitor updates.
+            Use -More VICTORY_OUTPUT=1920x1080 to request a different output size.
     high    for cards with more memory: textures at 1, the title's own render size, 2,500 MB of
             textures. On a 4 GB card it is a look, not a way to play.
 
@@ -36,7 +39,7 @@
 #>
 param(
     [Parameter(Mandatory)][string]$Exe,
-    [ValidateSet('low', 'medium', 'high')][string]$Quality = 'medium',
+    [ValidateSet('low', 'medium', 'high', 'dathi')][string]$Quality = 'medium',
     [ValidateSet('1', '0.5', '0.25')][string]$TextureScale,
     [ValidateSet('0.5', 'native')][string]$RenderScale,
     [int]$TextureBudgetMB,
@@ -67,6 +70,7 @@ if (-not $Victory) {
 $presets = @{
     low    = @{ Texture = '0.25'; Render = '0.5';    Budget = 0 }
     medium = @{ Texture = '0.25'; Render = '0.5';    Budget = 0 }
+    dathi  = @{ Texture = '0.25'; Render = '0.5';    Budget = 600 }
     high   = @{ Texture = '1';    Render = 'native'; Budget = 2500 }
 }
 $p = $presets[$Quality]
@@ -108,6 +112,22 @@ if ($p.Render -eq '0.5') {
 # The three water transmission programs (the light through the sea, and underwater) translate on
 # 32-lane cards only with the wave-wide form tried last. Without them the sea is a dark grey-blue.
 if (-not $NoWaterLight) { $set.VICTORY_WAVE_WIDE = 'last' }
+if ($Quality -eq 'dathi') {
+    $set.VICTORY_OUTPUT = '1280x720'
+    $set.VICTORY_CARD_BUFFERS_MIN_MB = '1'
+    $set.VICTORY_CARD_BUFFERS_MB = '640'
+    $set.VICTORY_CARD_STEPS = '1'
+    $set.VICTORY_TIMER_LOG = '1'
+    $set.VICTORY_PULSE = '1'
+    $set.VICTORY_GUARD_HOT = '200'
+    $set.VICTORY_ASYNC_SUBMIT = '1'
+    $set.VICTORY_GATHER_SHARED = '1'
+    $set.VICTORY_LIST_SKIP_RAW = '1'
+    $set.VICTORY_ALIAS_PACKED = '1'
+    $set.VICTORY_TEXTURE_BUDGET_SWEEP = '1'
+    $set.VICTORY_DEFRAG_SCAN = '1'
+    if (-not $NoWaterLight) { $set.VICTORY_WATER_INIT = '1' }
+}
 if ($LessFar) {
     $set.VICTORY_LOD_SCALE = '0.35'
     $set.VICTORY_SMALL_CULL = '2.5'

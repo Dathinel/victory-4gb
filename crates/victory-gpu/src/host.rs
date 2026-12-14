@@ -9367,6 +9367,12 @@ impl Meter {
                 self.textures.append(&mut spacing);
                 #[cfg(feature = "diagnostics")]
                 self.omissions.append(&mut spacing);
+                // Include DXGI residency headroom in release builds at the
+                // five-second boundary. Keep the one-second pulses cheap.
+                #[cfg(not(feature = "diagnostics"))]
+                if let Some(host) = host() {
+                    host.log_video_memory("at the monitor summary");
+                }
             }
             let totals = crate::draw::recorded_commands();
             let commands: [u64; 3] = std::array::from_fn(|i| totals[i].wrapping_sub(self.recorded[i]));
@@ -9518,7 +9524,7 @@ impl Meter {
         }
         let Some(caption) = &self.caption else { return };
         let summary = format!(
-            "VIctory 4 GB | {fps:.1} FPS · {ms:.1} ms | prep {cpu:.1} · GPU wait {gpu:.1} · back {back_ms:.1} ms | {draws:.0} draws | Dathi Build v13"
+            "VIctory 4 GB | {fps:.1} FPS · {ms:.1} ms | prep {cpu:.1} · GPU wait {gpu:.1} · back {back_ms:.1} ms | {draws:.0} draws | Dathi Build v17"
         );
         let mut text: Vec<u16> = summary.encode_utf16().collect();
         if !caption.is_empty()

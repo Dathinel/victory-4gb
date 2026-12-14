@@ -18,7 +18,7 @@ if (Test-Path $memory) {
 }
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text = 'VIctory on a 4 GB card'
+$form.Text = 'VIctory 4 GB | Dathi Build v17'
 $form.ClientSize = New-Object System.Drawing.Size 560, 470
 $form.FormBorderStyle = 'FixedDialog'; $form.MaximizeBox = $false; $form.StartPosition = 'CenterScreen'
 $form.Font = New-Object System.Drawing.Font 'Segoe UI', 9
@@ -50,7 +50,7 @@ $browse.Add_Click({
 $form.Controls.Add($browse)
 
 Add-Label 'Profile' 50
-$quality = Add-Combo 48 @('low', 'medium', 'high') $saved.Quality
+$quality = Add-Combo 48 @('low', 'medium', 'high', 'dathi') $saved.Quality
 Add-Label 'Texture scale' 82
 $texture = Add-Combo 80 @('(profile)', '1', '0.5', '0.25') $saved.Texture
 Add-Label 'Render scale' 114

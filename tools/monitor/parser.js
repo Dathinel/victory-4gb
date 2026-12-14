@@ -8,7 +8,7 @@
     const WINDOW_MS = 1500;
     const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
     const STAMP = /\b\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)/;
-    const RELEVANT = /ms\/frame|recording per frame|the card's clock per frame|preparing per frame, the submitting thread|video memory as the system counts it|card memory, the system's count|shader writes looked for on the CPU|steps done on the card instead of waiting|shader:?\s+does not translate|A\/B phase|VIctory pulse /i;
+    const RELEVANT = /ms\/frame|texture aliases per frame:|textures picked by index, the queue:|recording per frame|after a present |the card's clock per frame|the card's own stamps per frame|copies in the card's memory|indirect mesh dispatches|waits for every earlier shader write|reused global UAV waits per frame|GPU timing coverage per frame|kinds together:|preparing per frame, the submitting thread|video memory as the system counts it|card memory, the system's count|shader writes looked for on the CPU|steps done on the card instead of waiting|shader:?\s+does not translate|A\/B phase|VIctory pulse /i;
 
     function number(value) {
         if (value == null || value === '') return null;
@@ -22,6 +22,35 @@
 
     function rate(n, dt) {
         return n !== null && dt > 0 ? n / dt : null;
+    }
+
+    function omissionCounters(line, n) {
+        const profile = read(line, /\bomitted_profile=(\d+)\b/);
+        const building = read(line, /\bomitted_wait=(\d+)\b/);
+        const other = read(line, /\bomitted_other=(\d+)\b/);
+        if (!(n > 0 && [profile, building, other].every(Number.isSafeInteger))) return {};
+        const total = profile + building + other;
+        if (!Number.isSafeInteger(total)) return {};
+        return {
+            dropProfile: profile / n, dropCompiling: building / n, dropOther: other / n,
+            profilePct: total ? 100 * profile / total : null,
+        };
+    }
+    function textureCounters(line) {
+        const bytes = read(line, /\btex_bytes=(\d+)\b/);
+        const limit = read(line, /\btex_limit=(\d+)\b/);
+        if (!Number.isSafeInteger(bytes)) return {};
+        const full = read(line, /\btex_full=(\d+)\b/);
+        const released = read(line, /\btex_released=(\d+)\b/);
+        const remade = read(line, /\btex_remade=(\d+)\b/);
+        return {
+            texMiB: bytes / 1048576,
+            texLimit: Number.isSafeInteger(limit) ? limit / 1048576 : null,
+            texPct: Number.isSafeInteger(limit) && limit > 0 ? 100 * bytes / limit : null,
+            texFull: Number.isSafeInteger(full) ? full : null,
+            texReleased: Number.isSafeInteger(released) ? released : null,
+            texRemade: Number.isSafeInteger(remade) ? remade : null,
+        };
     }
 
     function parsePulse(line, t) {
@@ -43,6 +72,24 @@
     function summary(line, t, previous, shaderFails) {
         const head = /\b(\d+(?:\.\d+)?) fps,\s*(\d+(?:\.\d+)?) ms\/frame\b/.exec(line);
         if (!head) return null;
+        // New builds carry the exact present window even without the full
+        // diagnostic crate. Never bridge a missing summary with a guessed
+        // duration when an explicit interval is present.
+        const frames = read(line, /\binterval_frames=(\d+)\b/);
+        const us = read(line, /\binterval_us=(\d+)\b/);
+        const n = us > 0 && Number.isSafeInteger(frames) ? frames : null;
+        const dt = n !== null ? us / 1e6 : previous && t > previous.t ? (t - previous.t) / 1000 : null;
+        const samples = read(line, /\bframe_samples=(\d+)\b/);
+        const within = read(line, /\bwithin_50ms=(\d+)\b/);
+        const p90 = read(line, /\bp90_us=(\d+)\b/);
+        const max = read(line, /\bmax_us=(\d+)\b/);
+        const spacing = samples > 0 && samples <= n && within !== null && within <= samples &&
+            p90 !== null && max !== null && p90 <= max;
+        const direct = read(line, /\bdirect_cs=(\d+)\b/);
+        const compute = read(line, /\bindirect_cs=(\d+)\b/);
+        const graphics = read(line, /\bindirect_graphics=(\d+)\b/);
+        const skipped = read(line, /\bskipped_indirect=(\d+)\b/);
+        const calls = [direct,compute,graphics,skipped].every(Number.isSafeInteger) && n > 0;
         return {
             t, fps: number(head[1]), ms: number(head[2]),
             prep: read(line, /([\d.]+) (?:ms )?preparing:/),
@@ -54,8 +101,18 @@
             dropped: read(line, /dropped (?:per frame:\s*)?(\d+) without a host pipeline/),
             pending: read(line, /\((\d+) being made\)/),
             indirect: read(line, /(\d+) indirect\b/),
-            n: null, dt: previous && t > previous.t ? (t - previous.t) / 1000 : null,
-            rate: null, wait: null, own: null, budget: null, shared: null,
+            ...textureCounters(line),
+            ...omissionCounters(line, n),
+            n, dt, rate: rate(n, dt), wait: null, own: null, budget: null, shared: null,
+            ...(calls ? {
+                directCS: direct / n, indirectCS: compute / n, indirectGraphics: graphics / n,
+                indirectRecorded: (compute + graphics) / n, indirectSkipped: skipped / n,
+                indirectPct: compute + graphics + skipped > 0 ?
+                    100 * (compute + graphics) / (compute + graphics + skipped) : null,
+            } : {}),
+            frameSamples: spacing ? samples : null, within50: spacing ? within : null,
+            at50: spacing ? 100 * within / samples : null,
+            frameP90: spacing ? p90 / 1000 : null, frameMax: spacing ? max / 1000 : null,
             busy: read(line, /the card about ([\d.]+)% busy/),
             idle: null, gpuWait: null, heapWait: null, refresh: null, scanMB: null,
             guard: null, fills: null, shaderFails, ab: null,
@@ -63,6 +120,28 @@
     }
 
     function telemetry(line) {
+        if (line.includes('texture aliases per frame:')) {
+            const m = /texture aliases per frame: ([\d.]+) copies, ([\d.]+) direct, ([\d.]+) MiB staged, ([\d.]+) reused, ([\d.]+) skips after a source read, ([\d.]+) extra refreshes\b/.exec(line);
+            if (!m) return null;
+            const values = m.slice(1).map(number);
+            if (!values.every(Number.isFinite)) return null;
+            const [copies, direct, staged, reused, skips, refreshes] = values;
+            if (direct > copies || refreshes > copies || skips > reused) return null;
+            return {
+                aliasCopies: copies, aliasDirect: direct, aliasStaged: staged, aliasReused: reused,
+                aliasReadSkips: skips, aliasRefresh: refreshes,
+            };
+        }
+        if (line.includes('textures picked by index, the queue:')) {
+            const total = read(line, /the queue: (\d+) slots/);
+            const due = read(line, /(\d+) of them due/);
+            if (!Number.isSafeInteger(total) || !Number.isSafeInteger(due) || due > total) return null;
+            return {
+                texSlots: total, texDue: due,
+                texAge: read(line, /oldest written (\d+) frames ago/),
+                texAway: read(line, /(\d+) waiting for their memory/),
+            };
+        }
         if (line.includes('recording per frame')) {
             return {
                 n: read(line, /recording per frame \((\d+) frames?\)/),
@@ -71,10 +150,19 @@
             };
         }
         if (line.includes("the card's clock per frame")) {
+            const idle = read(line, /nothing of ours queued ([\d.]+) ms/);
+            const prep = read(line, /([\d.]+) ms of that while the submitting thread was working/);
             return {
-                idle: read(line, /nothing of ours queued ([\d.]+) ms/),
+                idle,
                 busy: read(line, /the card about ([\d.]+)% busy/),
                 gpuWait: read(line, /stood waiting for the card ([\d.]+) ms/),
+                ...(prep !== null && idle !== null && prep <= idle ? {prepIdle: prep} : {}),
+            };
+        }
+        if (line.includes('after a present ')) {
+            return {
+                first: read(line, /after a present ([\d.]+) ms until the first list call/),
+                firstSubmit: read(line, /([\d.]+) ms until the first submission/),
             };
         }
         if (line.includes('preparing per frame, the submitting thread')) {
@@ -103,6 +191,62 @@
             // Both counters are reported to tenths of a MiB.
             return { scanMB: windows === null || buffers === null ? null :
                 Math.round((windows + buffers) * 10) / 10 };
+        }
+        if (line.includes("indirect mesh dispatches:")) {
+            return {
+                requestedGroups: read(line, /(\d+) groups asked per frame/),
+                emptied: read(line, /([\d.]+) indirect records a frame ran empty/),
+            };
+        }
+        if (line.includes("waits for every earlier shader write") || line.includes("reused global UAV waits per frame")) {
+            return {
+                groupWaits: read(line, /(\d+) for the title's barrier groups/),
+                clamps: read(line, /(\d+) indirect commands bounded/),
+                reusedWait: read(line, /reused global UAV waits .*?title ([\d.]+)/),
+                reusedClamp: read(line, /reused global UAV waits .*?batch ([\d.]+)/),
+            };
+        }
+        if (line.includes("GPU timing coverage per frame")) {
+            return {
+                timedCalls: read(line, /([\d.]+) measured/),
+                overwritten: read(line, /([\d.]+) overwritten/),
+                overCapacity: read(line, /([\d.]+) beyond query capacity/),
+                unavailable: read(line, /([\d.]+) unavailable/),
+            };
+        }
+        if (line.includes("kinds together:") && line.includes("timing run")) {
+            return {
+                timedTotal: read(line, /kinds together: ([\d.]+) ms/),
+                timedIndirect: read(line, /\bindirect ([\d.]+) ms/),
+                timedCompute: read(line, /\bdispatch ([\d.]+) ms/),
+                timedClamp: read(line, /\bclamp ([\d.]+) ms/),
+                timedMesh: read(line, /\bmesh ([\d.]+) ms/),
+                timedAlias: read(line, /\balias ([\d.]+) ms/),
+            };
+        }
+        if (line.includes("host copies in the card's memory:")) {
+            const checked = read(line, /(\d+) pieces compared on the card/);
+            const fetched = read(line, /(\d+) of them fetched/);
+            return {
+                checked, fetched,
+                fetchedPct: checked > 0 && fetched !== null ? 100 * fetched / checked : null,
+                uploadMB: read(line, /([\d.]+) Mi?B sent up in \d+ ranges/),
+                readbackMB: read(line, /of them fetched \(([\d.]+) Mi?B\)/),
+                fetchWait: read(line, /more waits for the card \(([\d.]+) ms\)/),
+            };
+        }
+        if (line.includes("our passes over copies in the card's memory per frame")) {
+            return {
+                hashPasses: read(line, /(\d+) hash passes/),
+                hashPieces: read(line, /hash passes over (\d+) pieces/),
+                comparePasses: read(line, /(\d+) compare passes/),
+            };
+        }
+        if (line.includes("the card's own stamps per frame:")) {
+            return {
+                cardWork: read(line, /working ([\d.]+) ms/),
+                cardGap: read(line, /idle between them ([\d.]+) ms/),
+            };
         }
         if (line.includes('steps done on the card instead of waiting')) {
             return { fills: read(line, /([\d.]+) fills,/) };
@@ -180,6 +324,7 @@
                 this.rows.push(row);
                 if (this.rows.length > MAX_ROWS) this.rows.shift();
                 this._nearest.set(row, Object.create(null));
+                if (row.n !== null) this._nearest.get(row).n = 0;
                 for (const sample of this._recent) this._attach(row, sample);
                 return;
             }
@@ -208,10 +353,21 @@
             if (delta >= WINDOW_MS) return;
             const nearest = this._nearest.get(row);
             for (const [key, value] of Object.entries(sample.fields)) {
-                if (value === null || delta >= (nearest[key] ?? Infinity)) continue;
+                if (key === 'prepIdle' || value === null || delta >= (nearest[key] ?? Infinity)) continue;
                 nearest[key] = delta;
                 row[key] = value;
                 if (key === 'n') row.rate = rate(value, row.dt);
+                if (key === 'idle') {
+                    // Take both parts from the clock report which won for the total.
+                    row.prepIdle = sample.fields.prepIdle ?? null;
+                    row.titleIdle = row.prepIdle === null ? null : Math.round(10 * (row.idle - row.prepIdle)) / 10;
+                }
+            }
+            if (sample.fields.texSlots !== undefined) {
+                row.texDuePct = row.texSlots > 0 ? 100 * row.texDue / row.texSlots : null;
+            }
+            if (sample.fields.aliasCopies !== undefined) {
+                row.aliasDirectPct = row.aliasCopies > 0 ? 100 * row.aliasDirect / row.aliasCopies : null;
             }
         }
     };

@@ -1,4 +1,4 @@
-// node work/monitor9/parser.test.js
+// node --test tools/monitor/parser.test.js
 'use strict';
 const assert = require('node:assert/strict');
 const test = require('node:test');
@@ -34,6 +34,41 @@ test('script loads without Node globals and consumes partial ANSI and CRLF one c
     assert.equal(p.rows[0].rate, null);
 });
 
+test('GPU memory work remains distinct from CPU scans, waits, and queue estimates', () => {
+    const p = new Parser().push(
+        log(4994, "the card's own stamps per frame: 38.0 submissions, working 54.1 ms, idle between them 6.8 ms, the longest 12.8 ms") +
+        log(4997, "our passes over copies in the card's memory per frame: 253 hash passes over 448 pieces after ranges were sent up (VICTORY_CARD_REHASH_RUNS=1 joins them: now on), 67 compare passes") +
+        log(4999, "host copies in the card's memory: 75 copies 713 MB, their bytes from before 0 MB; per frame: 29.1 MB sent up in 6863 ranges, 12318 pieces compared on the card, 145 of them fetched (8.8 MB) with 12.7 more waits for the card (5.5 ms)") +
+        log(5000, summary) + log(5003, clock) + log(5006, scan));
+    const r = p.rows[0];
+    assert.deepEqual([r.hashPasses,r.hashPieces,r.comparePasses],[253,448,67]);
+    assert.deepEqual([r.checked,r.fetched,r.uploadMB,r.readbackMB,r.fetchWait],[12318,145,29.1,8.8,5.5]);
+    assert.equal(r.fetchedPct,100 * 145 / 12318);
+    assert.deepEqual([r.cardWork,r.cardGap,r.idle,r.gpuWait,r.scanMB],[54.1,6.8,1.7,2.8,29.7]);
+    p.push(log(9999, "host copies in the card's memory: 0 pieces compared on the card, 0 of them fetched (0 MB)") + log(10000, summary));
+    assert.equal(p.rows[1].checked,0);
+    assert.equal(p.rows[1].fetchedPct,undefined);
+    assert.equal(p.rows[1].cardWork,undefined);
+});
+
+test('GPU timings, recorded calls and empty records have independent denominators', () => {
+    const commands = summary + ' interval_frames=80 interval_us=5100000 direct_cs=800 indirect_cs=160 indirect_graphics=640 skipped_indirect=200';
+    const p = new Parser().push(log(4998, "indirect mesh dispatches: the largest group count asked for 2727 (run: at most 65535), 34181 groups asked per frame; 0.00 indirect records a frame ran empty for want of their list's budget") +
+        log(5000, commands) + log(5003, "waits for every earlier shader write, per frame: 829 for the title's barrier groups, 0 for its barriers on buffers; 168 indirect commands bounded; barrier experiment 0; reused global UAV waits per frame (VICTORY_REUSE_UAV_WAIT): title 35.00, batch 2.00") +
+        log(5006, "GPU timing coverage per frame (annotated commands in collected lists): 5235.8 measured, 1.0 overwritten by list reuse, 2.0 beyond query capacity, 3.0 unavailable") +
+        log(5007, "the card's time by command (timing run), all 1080 kinds together: 51.2 ms a frame; by first word: indirect 27.2 ms in 3415, dispatch 19.1 ms in 1158, clamp 0.7 ms in 182, alias 1.5 ms in 80"));
+    const r=p.rows[0];
+    assert.deepEqual([r.directCS,r.indirectCS,r.indirectGraphics,r.indirectRecorded,r.indirectSkipped,r.indirectPct],[10,2,8,10,2.5,80]);
+    assert.deepEqual([r.indirect,r.requestedGroups,r.emptied,r.groupWaits,r.clamps,r.reusedWait,r.reusedClamp],[499,34181,0,829,168,35,2]);
+    assert.deepEqual([r.timedTotal,r.timedIndirect,r.timedCompute,r.timedClamp,r.timedAlias],[51.2,27.2,19.1,0.7,1.5]);
+    assert.deepEqual([r.timedCalls,r.overwritten,r.overCapacity,r.unavailable],[5235.8,1,2,3]);
+    p.push(log(10000,commands.replace(/(\w+_cs|indirect_graphics|skipped_indirect)=\d+/g,'$1=0')));
+    assert.equal(p.rows[1].indirectPct,null);
+    assert.equal(p.rows[1].timedTotal,undefined);
+    p.push(log(15000,summary));
+    assert.equal(p.rows[2].indirectRecorded,undefined);
+});
+
 test('full row, closest per metric, duplicate fills and last-row updates', () => {
     const p = new Parser();
     p.push(log(0, summary) + log(100, fail) + log(4010, clock.replace('97%', '2%')) +
@@ -48,7 +83,8 @@ test('full row, closest per metric, duplicate fills and last-row updates', () =>
         t: start + 5000, fps: 16.2, ms: 61.8, prep: 47.3, copy: 14.3, tex: 3.6,
         gpu: 2.8, back: 11.3, draw: 3529, dropped: 104, pending: 0, indirect: 499,
         n: 83, dt: 5, rate: 83 / 5, wait: 0, own: 3123, budget: 3367, shared: 4677,
-        busy: 97, idle: 1.7, gpuWait: 2.8, heapWait: 4.3, refresh: 11.2,
+        frameSamples: null, within50: null, at50: null, frameP90: null, frameMax: null,
+        busy: 97, idle: 1.7, prepIdle: 1.6, titleIdle: 0.1, gpuWait: 2.8, heapWait: 4.3, refresh: 11.2,
         scanMB: 29.7, guard: 6.5, fills: 2.25, shaderFails: 1, ab: null,
     });
 });
@@ -99,6 +135,97 @@ test('pulse has its own clock, never changes summary intervals or rows', () => {
     assert.equal(p.rows.length, 2);
     assert.equal(p.rows[1].dt, 5);
     assert.equal(p.rows[1].n, null);
+});
+
+test('omission ratios use only classified reports from complete present windows', () => {
+    const p = new Parser();
+    const window = summary + ' interval_frames=70 interval_us=5000000';
+    const counts = ' omitted_profile=40390 omitted_wait=35 omitted_other=70';
+    p.push(log(0, window + counts) + log(5000, summary + counts));
+    const [a, b] = p.rows;
+    assert.deepEqual([a.dropProfile, a.dropCompiling, a.dropOther], [577, 0.5, 1]);
+    assert.equal(a.profilePct, 100 * 40390 / 40495);
+    assert.equal(b.dropOther, undefined);
+    p.push(log(10000, window + ' omitted_profile=0 omitted_wait=0 omitted_other=0'));
+    assert.equal(p.rows[2].profilePct, null);
+    assert.equal(p.rows[2].dropOther, 0);
+    p.push(log(15000, window + ' omitted_profile=1 omitted_other=0'));
+    assert.equal(p.rows[3].profilePct, undefined);
+    p.push(log(20000, window + counts.replace('40390','9007199254740991')));
+    assert.equal(p.rows[4].dropOther, undefined);
+});
+test('texture budget and queue are distinct from the DXGI budget and per-frame counts', () => {
+    const p = new Parser();
+    const queue = 'textures picked by index, the queue: 150 slots, 36 of them due (the oldest written 8 frames ago), 12 waiting for their memory, 3 uploaded in part';
+    const fields = ' tex_bytes=660602880 tex_full=43 tex_released=29 tex_remade=3';
+    p.push(log(0, queue) + log(1, summary + fields + ' tex_limit=629145600') + log(5, mem));
+    let [a] = p.rows;
+    assert.deepEqual([a.texMiB,a.texLimit,a.texPct,a.texFull,a.texReleased,a.texRemade],[630,600,105,43,29,3]);
+    assert.deepEqual([a.texSlots,a.texDue,a.texDuePct,a.texAge,a.texAway],[150,36,24,8,12]);
+    assert.equal(a.budget,3367);
+    p.push(log(5000, summary + fields) + log(5010, queue.replace('150 slots','0 slots')));
+    assert.equal(p.rows[1].texLimit,null);
+    assert.equal(p.rows[1].texPct,null);
+    assert.equal(p.rows[1].texSlots,undefined);
+    p.push(log(10000, summary + fields + ' tex_limit=0') + log(10040, queue.replace('150 slots, 36','0 slots, 0')));
+    assert.equal(p.rows[2].texLimit,0);
+    assert.equal(p.rows[2].texPct,null);
+    assert.equal(p.rows[2].texDuePct,null);
+    p.push(log(15000, summary) + log(15001, queue));
+    assert.equal(p.rows[3].texMiB,undefined);
+    assert.equal(p.rows[3].texDue,36);
+});
+
+test('exact host window and real frame spacing are usable with no copystat lines', () => {
+    const p = new Parser();
+    const window = ' interval_frames=100 interval_us=5125000';
+    const times = ' frame_samples=99 within_50ms=72 p90_us=62005 max_us=127005';
+    p.push(log(0, summary + window + times) + log(3, record));
+    const r = p.rows[0];
+    assert.equal(r.n, 100);
+    assert.equal(r.dt, 5.125);
+    assert.equal(r.rate, 100 / 5.125);
+    assert.deepEqual([r.frameP90,r.frameMax,r.frameSamples,r.within50,r.at50], [62.005,127.005,99,72,7200/99]);
+    // Missing updates should not make the later sample half as fast.
+    p.push(log(11000, summary + window));
+    assert.equal(p.rows[1].rate, r.rate);
+    assert.equal(p.rows[1].frameMax, null);
+    p.push(log(17000, summary + window + times.replace('72', '102')));
+    assert.equal(p.rows[2].at50, null);
+});
+
+test('direct alias copies use only copies as denominator and keep staged MiB distinct', () => {
+    const p = new Parser();
+    const stats = 'texture aliases per frame: 80.00 copies, 70.00 direct, 3.94 MiB staged, 640.10 reused, 2.00 skips after a source read, 10.00 extra refreshes';
+    p.push(log(0,summary)+log(1,stats)+log(5000,summary));
+    assert.equal(p.rows[0].aliasDirectPct,87.5);
+    assert.equal(p.rows[0].aliasReused,640.1);
+    assert.equal(p.rows[0].aliasStaged,3.94);
+    assert.equal(p.rows[0].aliasRefresh,10);
+    p.push(log(5001,stats.replace('70.00','90.00'))+log(5002,stats.replace('3.94','3..4')));
+    assert.equal(p.rows[1].aliasDirect,undefined);
+    p.push(log(5010,stats));
+    assert.equal(p.rows[1].aliasDirectPct,87.5);
+    p.push(log(5003,stats.replace('80.00','0').replace('70.00','0').replace('10.00','0')));
+    assert.equal(p.rows[1].aliasCopies,0);
+    assert.equal(p.rows[1].aliasDirectPct,null);
+});
+
+test('split an idle interval only from the same clock report', () => {
+    const p = new Parser();
+    const a = "the card's clock per frame: nothing of ours queued 4.5 ms (the card about 93% busy by this count)";
+    const b = a + ', 4.2 ms of that while the submitting thread was working';
+    p.push(log(0,summary) + log(80,b));
+    assert.equal(p.rows[0].prepIdle,4.2);
+    assert.equal(p.rows[0].titleIdle,0.3);
+    p.push(log(30,a) + log(50,b) + log(100,b));
+    assert.equal(p.rows[0].prepIdle,null);
+    assert.equal(p.rows[0].titleIdle,null);
+    p.push(log(10,b.replace('4.2','9.3')));
+    assert.equal(p.rows[0].prepIdle,null);
+    p.push(log(1,'after a present 1.1 ms until the first list call and 2.5 ms until the first submission'));
+    assert.equal(p.rows[0].first,1.1);
+    assert.equal(p.rows[0].firstSubmit,2.5);
 });
 
 test('rolling limit, malformed or oversize lines, arbitrary chunk boundaries', () => {

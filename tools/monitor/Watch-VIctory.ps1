@@ -120,6 +120,27 @@ function Get-VictoryGpuSample([string]$Exe) {
     }
 }
 
+function Get-VictoryGpuReading([string]$Exe, [hashtable]$Retry) {
+    # Skip a bounded number of polling cycles after a transient failure.
+    # Never publish an old measurement with a new timestamp.
+    if ($Retry.skip -gt 0) {
+        $Retry.skip--
+        return $null
+    }
+    try {
+        $sample = Get-VictoryGpuSample $Exe
+        $Retry.delay = 0
+        return $sample
+    } catch {
+        if ($Retry.delay -eq 0) {
+            Write-Warning "$($_.Exception.Message) The log stays live. Retrying the GPU query."
+        }
+        $Retry.delay = [Math]::Min(16, [Math]::Max(1, 2 * $Retry.delay))
+        $Retry.skip = $Retry.delay - 1
+        return $null
+    }
+}
+
 function Publish-VictoryFeed([string]$Path, $Packet) {
     $json = ConvertTo-Json -InputObject $Packet -Depth 3 -Compress
     $next = "$Path.next"
@@ -160,15 +181,12 @@ try {
     $window = $null
     $unreadable = $false
     $warned = $false
+    $retry = @{ delay = 0; skip = 0 }
     while ($Samples -eq 0 -or $seq -lt $Samples) {
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $nv = $null
         if ($smi) {
-            try { $nv = Get-VictoryGpuSample $smi }
-            catch {
-                Write-Warning "$($_.Exception.Message) Continuing with log data only."
-                $smi = $null
-            }
+            $nv = Get-VictoryGpuReading $smi $retry
         }
         try {
             $window = Read-VictoryWindow $logPath $window

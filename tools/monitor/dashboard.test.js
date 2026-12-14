@@ -22,8 +22,67 @@ function dashboard(){
   }
   return {nodes,run:code=>vm.runInContext(code,context),context};
 }
-test('example has the two 44-report series with a selectable time and goal',()=>{
+test('command strip separates measured time from call share and hides missing counters',()=>{
+  const {run,nodes}=dashboard();
+  assert.equal(run("commandLanes({}).length"),0);
+  run("source={rows:[{directCS:120,indirectCS:30,indirectRecorded:200,indirectSkipped:50,indirectPct:80,timedTotal:52,timedIndirect:26,checked:12500,fetched:125,fetchedPct:1,fetchWait:4.6,t:5000}]};render()");
+  assert.equal(nodes.get('commandStrip').hidden,false);
+  assert.equal(run("JSON.stringify(commandLanes(source.rows[0]).map(l=>l.value))"),'[80,20,50,1]');
+  assert.match(nodes.get('commandStrip').innerHTML,/150 llamadas/);
+  run("source={rows:[]};render()");
+  assert.equal(nodes.get('commandStrip').hidden,true);
+});
+
+test('reports show the intentional share and preserve unexpected omissions per frame',()=>{
+  const {run}=dashboard();
+  assert.equal(run("commandLanes({dropProfile:10}).length"),0);
+  assert.equal(run("commandLanes({dropProfile:98,dropCompiling:1,dropOther:1,profilePct:98})[0].value"),98);
+  assert.equal(run("commandLanes({dropProfile:0,dropCompiling:0,dropOther:0,profilePct:null})[0].headline"),'Sin omisiones');
+});
+test('texture pressure shows interval activity even when no fixed quota is enabled',()=>{
+  const {run,nodes}=dashboard();
+  run("source={rows:[{texMiB:630,texLimit:600,texFull:5,texRemade:2,texDue:36,texSlots:150,texAge:8,t:5000}]};render()");
+  const html=nodes.get('commandStrip').innerHTML;
+  assert.match(html,/630 \/ 600 MiB/);
+  assert.match(html,/5 pasadas sin espacio/);
+  assert.match(html,/36 de 150/);
+  assert.equal(run("JSON.stringify(commandLanes(source.rows[0]).map(l=>l.value))"),'[105,24]');
+  assert.equal(run("commandLanes({texMiB:550,texLimit:null})[0].value"),null);
+  assert.equal(run("commandLanes({texMiB:550,texLimit:null})[0].headline"),'550 MiB');
+});
+
+test('launch preset has two measured runs and a synchronized GPU sample per interval',()=>{
   const {nodes,run}=dashboard();
+  const d=run('distribution(source.rows)');
+  assert.equal(d.total,49);assert.equal(d.count,3897);assert.equal(d.samples,3897);
+  assert.equal(d.within,36);assert.equal(d.met,0);assert.equal(d.mean.toFixed(2),'15.41');
+  assert.equal(run('distribution(ref).count'),3951);
+  assert.equal(run('nvHistory.length'),49);
+  assert.ok(run('source.rows.every(r=>deviceAt(r.t,true)?.gpuTotal===4096)'));
+  assert.match(nodes.get('tiles').innerHTML,/VRAM total · NVIDIA/);
+  assert.match(nodes.get('costBars').innerHTML,/Espera de lectura/);
+  assert.doesNotMatch(nodes.get('tiles').innerHTML,/NaN|undefined|Infinity|— %/);
+  run("choose(7);reset('blank','file')");
+  assert.equal(run('ref.length'),0);
+  assert.equal(run('nvHistory.length'),0);
+  assert.equal(run('deviceAt(null)'),null);
+});
+test('engine budgets and device totals are not mixed or extrapolated',()=>{
+  const {run}=dashboard();
+  const own=run('memoryCard({own:2700,budget:3000},{gpuUsed:3600,gpuTotal:4096})');
+  assert.equal(own.ratio,90);
+  assert.equal(own.title,'VRAM del motor');
+  assert.equal(run('memoryCard({own:0,budget:3000},null).ratio'),0);
+  assert.equal(run('memoryCard({own:500,budget:0},null).ratio'),null);
+  assert.equal(run('memoryCard({budget:3500},{gpuUsed:900}).ratio'),null);
+  assert.equal(run('memoryCard({budget:3500},{gpuUsed:1024,gpuTotal:4096}).ratio'),25);
+  assert.equal(run('memoryCard({},null).hint'),'Sin lectura disponible');
+  assert.equal(run('tasksFor({wait:0,fetchWait:4})[4][0]'),'wait');
+  assert.equal(run('tasksFor({fetchWait:4})[4][0]'),'fetchWait');
+});
+test('v8 example has the two 44-report series with a selectable time and goal',()=>{
+  const {nodes,run}=dashboard();
+  nodes.get('preset').value='pair';nodes.get('preset').onchange();
   assert.equal(run('source.rows.length'),44);
   assert.equal(run('ref.length'),44);
   assert.match(nodes.get('trend').innerHTML,/stroke-dasharray/);
@@ -36,6 +95,20 @@ test('example has the two 44-report series with a selectable time and goal',()=>
   }
   nodes.get('pin').onclick();assert.equal(run('ref.length'),44);
   nodes.get('clear').onclick();assert.equal(run('ref.length'),0);
+});
+test('narrow plots keep the cursor aligned with both edges and the midpoint',()=>{
+  const {nodes,run}=dashboard();
+  const trend=nodes.get('trend');
+  for(const w of [276,360,700,1500]){
+    trend.clientWidth=w;
+    const width=run('render();chartWidth()');
+    const start=23+w*58/width,stop=23+w*(width-17)/width;
+    trend.getBoundingClientRect=()=>({left:23,width:w,height:w*222/width});
+    for(const [clientX,index] of [[start,0],[(start+stop)/2,24],[stop,48]]){
+      trend.onclick({clientX});
+      assert.equal(+nodes.get('cursor').value,index);
+    }
+  }
 });
 test('sliding snapshots deduplicate overlapping bytes and reset cleanly on rotation',()=>{
   const {run,context,nodes}=dashboard();
@@ -84,11 +157,32 @@ test('missing intervals and independently sampled NVIDIA counters remain distinc
   const s=run('distribution([{rate:10,dt:1,n:10},{rate:20,dt:4,n:80},{ms:30},{}])');
   assert.equal(s.mean,18);assert.equal(s.p90,100);assert.equal(s.median,50);
   assert.equal(s.met,1);assert.equal(s.total,2);
-  run('gpu={t:9000};nvHistory=[{t:3000},{t:7000},gpu]');
+  run('mode="feed";gpu={t:9000};nvHistory=[{t:3000},{t:7000},gpu]');
   assert.equal(run('deviceAt(500).t'),9000);
   assert.equal(run('deviceAt(500,true).t'),3000);
   assert.equal(run('deviceAt(499,true)'),null);
   assert.equal(run('deviceAt(5400,true).t'),7000);
   assert.equal(run("reset('blank','file');snapshot()"),undefined);
   assert.equal(run('nvHistory.length'),0);
+});
+test('idle time and direct copies keep their own denominators in the panel',()=>{
+  const {run}=dashboard();
+  const lanes=run('commandLanes({idle:5,prepIdle:4,titleIdle:1,aliasCopies:160,aliasDirect:140,aliasDirectPct:87.5,aliasStaged:2})');
+  assert.equal(lanes.length,2);
+  assert.equal(lanes[0].value,87.5);
+  assert.equal(lanes[1].value,80);
+  assert.equal(run('commandLanes({idle:5,prepIdle:null,titleIdle:null}).length'),0);
+});
+
+test('the fixed frame budget counts actual frames, independently of the selected goal',()=>{
+  const {nodes,run}=dashboard();
+  const d=run("distribution([{frameSamples:20,within50:13},{frameSamples:80,within50:72},{rate:10,dt:5,n:50}])");
+  assert.equal(d.at50,85);
+  assert.equal(d.samples,100);
+  assert.equal(d.met,0);
+  run("reset('blank','file')");
+  assert.equal(nodes.get('spacing').hidden,true);
+  run("source={rows:[{frameSamples:5,within50:2,at50:40,frameP90:79.99,frameMax:100,rate:14,t:5000}]};target=10;render()");
+  assert.equal(nodes.get('spacing').hidden,false);
+  assert.match(nodes.get('spacing').innerHTML,/40,0 %/);
 });

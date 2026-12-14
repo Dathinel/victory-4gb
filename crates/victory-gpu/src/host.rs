@@ -2858,14 +2858,15 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    // The second argument is the element dedup_by keeps. It can
+    // already contain the union of several preceding intervals.
+    ranges.dedup_by(|next, kept| {
+        if next.0 > kept.1 {
+            return false;
         }
-    }
-    *ranges = out;
+        kept.1 = kept.1.max(next.1);
+        true
+    });
 }
 
 /// Whether anything is in the air.
@@ -3597,14 +3598,50 @@ struct RelayBack {
     found: Option<Vec<Vec<(usize, usize)>>>,
 }
 
-fn relay_hand_back(back: &[Declared]) -> RelayBack {
+/// Keep the order in which the copies first appeared, independently
+/// of hash order. Borrow the owners from the flights: their original
+/// ranges must still reach copy_back_done separately after the merge.
+type RelayRanges<'a, T> = (&'a std::sync::Arc<T>, Vec<(usize, usize)>);
+
+fn relay_ranges<'a, T: 'a>(
+    declarations: impl Iterator<Item = &'a (std::sync::Arc<T>, Vec<(usize, usize)>)>,
+) -> Vec<RelayRanges<'a, T>> {
+    let mut grouped: Vec<RelayRanges<'a, T>> = Vec::new();
+    let mut places = ByCopy::<usize>::default();
+    for (owner, ranges) in declarations {
+        // A few copies are cheaper to scan than to index. Build the
+        // address index once when a larger batch actually needs it.
+        if grouped.len() < 8 {
+            if let Some((_, all)) = grouped.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, owner)) {
+                all.extend_from_slice(ranges);
+            } else {
+                grouped.push((owner, ranges.clone()));
+            }
+            continue;
+        }
+        if places.is_empty() {
+            places.extend(grouped.iter().enumerate().map(|(i, (s, _))| (std::sync::Arc::as_ptr(s) as usize, i)));
+        }
+        let key = std::sync::Arc::as_ptr(owner) as usize;
+        let i = *places.entry(key).or_insert_with(|| {
+            grouped.push((owner, Vec::with_capacity(ranges.len())));
+            grouped.len() - 1
+        });
+        grouped[i].1.extend_from_slice(ranges);
+    }
+    for (_, spans) in &mut grouped {
+        spans.retain(|&(from, to)| from < to);
+        join_ranges(spans, []);
+    }
+    grouped
+}
+
+fn relay_hand_back<'a>(back: impl Iterator<Item = &'a Declared>) -> RelayBack {
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    for (shadow, declared) in back {
+    for (shadow, spans) in relay_ranges(back) {
         if shadow.carded() {
             continue;
         }
-        let mut spans: Vec<(usize, usize)> = Vec::new();
-        join_ranges(&mut spans, declared.iter().copied());
         for &(from, to) in &spans {
             shadow.relay_compared(from, to - from);
         }
@@ -3815,6 +3852,44 @@ pub(crate) use stamps::{timeline_ready, timeline_restart, timeline_stamps};
 #[cfg(test)]
 mod late_tests {
     use super::{continues, join_ranges, touches};
+
+    #[test]
+    fn relay_ranges_crossing_the_index_threshold_preserves_every_owner() {
+        use std::sync::Arc;
+        for count in [0usize, 1, 7, 8, 9, 64] {
+            let owners: Vec<_> = (0..count).map(|_| Arc::new(0u8)).collect();
+            let first: Vec<_> = owners.iter().map(|a| (a.clone(), vec![(3, 5)])).collect();
+            let next: Vec<_> = owners.iter().rev().map(|a| (a.clone(), vec![(1, 3), (5, 5)])).collect();
+            let grouped = super::relay_ranges(first.iter().chain(&next));
+            assert_eq!(grouped.len(), count);
+            for ((owner, spans), expected) in grouped.iter().zip(&owners) {
+                assert!(Arc::ptr_eq(owner, expected));
+                assert_eq!(spans, &[(1, 5)]);
+            }
+        }
+    }
+
+    #[test]
+    fn relay_ranges_group_by_identity_in_flight_order() {
+        use std::sync::Arc;
+        let a = Arc::new(3);
+        let b = Arc::new(3); // Same contents, different owner.
+        let c = Arc::new(7);
+        let first = [(a.clone(), vec![(8, 10), (2, 5), (4, 4)]), (b.clone(), vec![(1, 3)])];
+        let second = [
+            (b.clone(), vec![(2, 4), (9, 8)]),
+            (a.clone(), vec![(5, 8), (2, 5), (11, 15)]),
+            (c.clone(), vec![]),
+        ];
+        let grouped = super::relay_ranges(first.iter().chain(&second));
+        assert_eq!(grouped.len(), 3);
+        assert!(Arc::ptr_eq(&a, grouped[0].0));
+        assert!(Arc::ptr_eq(&b, grouped[1].0));
+        assert_eq!(grouped[0].1, [(2, 10), (11, 15)]);
+        assert_eq!(grouped[1].1, [(1, 4)]);
+        assert!(grouped[2].1.is_empty());
+        assert_eq!(first[0].1, [(8, 10), (2, 5), (4, 4)]);
+    }
 
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.
@@ -4989,16 +5064,8 @@ impl Host {
                 }
                 let plans: Vec<(&CardPlan, u64)> = flights.iter().filter_map(|f| Some((f.card.as_ref()?, f.fence))).collect();
                 // (Each byte once: the ranges are joined.)
-                let mut back: Vec<Declared> = Vec::new();
-                for flight in &flights {
-                    for (shadow, ranges) in flight.back.iter().filter(|(shadow, _)| !shadow.carded()) {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => all.extend_from_slice(ranges),
-                            None => back.push((shadow.clone(), ranges.clone())),
-                        }
-                    }
-                }
-                let mut hand_back = relay_hand_back(&back);
+                let back = flights.iter().flat_map(|flight| &flight.back).filter(|(shadow, _)| !shadow.carded());
+                let mut hand_back = relay_hand_back(back);
                 stage.next("landing: copies in the card's memory");
                 self.relay_card_back(&plans, fetch, &mut || {
                     if crate::land::on() {

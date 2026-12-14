@@ -199,10 +199,32 @@ pub(crate) fn alias_epoch() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_EPOCH").is_none_or(|v| v != "0"))
 }
 
+/// The title stores packed light as uints. D3D12 explicitly permits a
+/// one-to-one reinterpret copy from R32_UINT to R9G9B9E5_SHAREDEXP.
+/// Only the observed direction, complete subresources and single samples.
+/// https://learn.microsoft.com/windows/win32/api/d3d12/nf-d3d12-id3d12graphicscommandlist-copyresource#reinterpret-copy
+fn packed_light(src: &D3D12_RESOURCE_DESC, dst: &D3D12_RESOURCE_DESC) -> bool {
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP};
+    src.Format == DXGI_FORMAT_R32_UINT
+        && dst.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP
+        && src.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && dst.Dimension == src.Dimension
+        && src.Width != 0 && src.Width == dst.Width
+        && src.Height != 0 && src.Height == dst.Height
+        && src.DepthOrArraySize != 0 && src.DepthOrArraySize == dst.DepthOrArraySize
+        && src.MipLevels != 0 && src.MipLevels == dst.MipLevels
+        && src.SampleDesc.Count == 1 && src.SampleDesc.Quality == 0
+        && src.SampleDesc == dst.SampleDesc
+        && u32::from(src.DepthOrArraySize) * u32::from(src.MipLevels) <= ALIAS_PARTS
+}
+
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
-/// layer are copied as they are, through a buffer. Recorded the first time
+/// layer are copied as they are. VICTORY_ALIAS_PACKED=1 uses a direct
+/// copy for packed light instead of two copies through an intermediate
+/// buffer. This changes neither freshness nor barriers on the textures.
+/// Recorded the first time
 /// the list reads the view. Unless VICTORY_ALIAS_EPOCH=0, track writes at
 /// either end across intervening SRV and copy-source reads, on this
 /// recording only. The caller binds the view as an SRV afterwards.
@@ -247,10 +269,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // SAFETY: the two Arcs keep the descriptions' resources alive.
     let descs = std::cell::LazyCell::new(|| unsafe { [from.GetDesc(), to.GetDesc()] });
     let Some(host) = host() else { return false };
-    let through = {
+    let through = if crate::opt_in!("VICTORY_ALIAS_PACKED") && packed_light(&descs[0], &descs[1]) {
+        None
+    } else {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        match map.get_mut(&(placed as usize)) {
+        Some(match map.get_mut(&(placed as usize)) {
             Some(entry) if entry.copies == copies => entry.through.clone(),
             Some(entry) if entry.descs == *descs => {
                 entry.copies = copies;
@@ -336,7 +360,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 map.insert(placed as usize, AliasEntry { copies, descs: *descs, through: through.clone() });
                 through
             }
-        }
+        })
     };
     // The staging path also consults first_use. Keep the old skip
     // condition only in the control run, never as a proof of freshness.
@@ -353,53 +377,65 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     }
     card_writes(list, placed, to, None);
     list.settle(&view, COPY_DEST);
-    let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: a borrowed pointer the location never releases.
-        pResource: unsafe { std::mem::transmute_copy(texture) },
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: index as u32,
-        },
-    };
-    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: *row,
-        },
-    };
-    let (common, read, written) = (
-        D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_STATE_COPY_SOURCE,
-        D3D12_RESOURCE_STATE_COPY_DEST,
-    );
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     #[cfg(feature = "diagnostics")]
     {
         use crate::copystat::{C, add};
+        let path = if through.is_none() { " packed" } else { "" };
+        list.note_op(|| format!("alias copy of {source:?} into {placed:?}{path}"));
         add(C::AliasCopies, 1);
-        add(C::AliasBytes, through.bytes);
-    }
-    // SAFETY: an open list, live textures and matching footprints.
-    unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
-        for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+        if let Some(buffered) = &through {
+            add(C::AliasBytes, buffered.bytes);
+        } else {
+            add(C::AliasDirect, 1);
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
-        }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
     }
-    list.keep(&through.buffer);
+    if let Some(through) = through {
+        let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: index as u32,
+            },
+        };
+        let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: *row,
+            },
+        };
+        let (common, read, written) = (
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
+        // SAFETY: an open list, live textures and matching footprints.
+        unsafe {
+            list.list
+                .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+            for (index, (of_written, _)) in through.parts.iter().enumerate() {
+                list.list
+                    .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+            }
+            list.list
+                .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+            for (index, (_, of_read)) in through.parts.iter().enumerate() {
+                list.list
+                    .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
+            }
+            list.list
+                .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+        }
+        list.keep(&through.buffer);
+    } else {
+        // SAFETY: complete, distinct resources, held by this list. All
+        // subresources have matching dimensions and the packed formats
+        // above are an explicit D3D12 reinterpret pair. Both resources
+        // have already been transitioned to their respective copy states.
+        unsafe { list.list.CopyResource(to, from) };
+    }
     // A draw that also writes the source (a view of it handled before
     // this one) needs it in that state again; the next read of the alias
     // then copies once more, as it must after a write.
@@ -2052,6 +2088,40 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    #[test]
+    fn packed_light_copy_needs_a_complete_matching_integer_pair() {
+        use super::packed_light;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let src = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R32_UINT,
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 256,
+            Height: 256,
+            MipLevels: 9,
+            DepthOrArraySize: 6,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let dst = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+            ..src
+        };
+        assert!(packed_light(&src, &dst));
+        assert!(!packed_light(&dst, &src));
+        assert!(!packed_light(&src, &src));
+        assert!(!packed_light(&D3D12_RESOURCE_DESC { Format: DXGI_FORMAT_R32_FLOAT, ..src }, &dst));
+        // A matching part count is insufficient for CopyResource.
+        assert!(!packed_light(&src, &D3D12_RESOURCE_DESC { DepthOrArraySize: 9, MipLevels: 6, ..dst }));
+        assert!(!packed_light(&src, &D3D12_RESOURCE_DESC { Width: 128, ..dst }));
+        assert!(!packed_light(&src, &D3D12_RESOURCE_DESC { Height: 128, ..dst }));
+        assert!(!packed_light(&src, &D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE3D, ..dst }));
+        let ms = DXGI_SAMPLE_DESC { Count: 4, Quality: 0 };
+        assert!(!packed_light(&D3D12_RESOURCE_DESC { SampleDesc: ms, ..src }, &D3D12_RESOURCE_DESC { SampleDesc: ms, ..dst }));
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does

@@ -91,6 +91,7 @@ pub(crate) enum C {
     /// Alias payload (one leg), real copies and cache decisions per frame.
     AliasBytes,
     AliasCopies,
+    AliasDirect,
     AliasReused,
     AliasAfterRead,
     AliasRepaired,
@@ -1195,8 +1196,9 @@ pub(crate) fn log(frames: f64) {
     );
     if c[C::AliasCopies as usize] + c[C::AliasReused as usize] > 0.0 {
         tracing::info!(
-            "texture aliases per frame: {:.2} copies, {:.2} MiB payload, {:.2} reused, {:.2} skips after a source read, {:.2} extra refreshes",
+            "texture aliases per frame: {:.2} copies, {:.2} direct, {:.2} MiB staged, {:.2} reused, {:.2} skips after a source read, {:.2} extra refreshes",
             c[C::AliasCopies as usize],
+            c[C::AliasDirect as usize],
             c[C::AliasBytes as usize] / 1_048_576.0,
             c[C::AliasReused as usize],
             c[C::AliasAfterRead as usize],

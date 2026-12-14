@@ -197,9 +197,64 @@ fn sync_early() -> Option<std::time::Duration> {
     })
 }
 
-/// The thread's work: rounds asked for, rounds done.
+/// A hint may shorten only an existing early-round timeout. Never turn a
+/// hint into a numbered round: a landing may change descriptor bytes after
+/// the early pass, so the submitter still needs its ordinary pass afterwards.
 #[cfg(windows)]
-static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64)>, std::sync::Condvar) = (std::sync::Mutex::new((0, 0)), std::sync::Condvar::new());
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EarlyRound {
+    Idle,
+    Sleeping,
+    Hinted,
+}
+
+#[cfg(windows)]
+impl EarlyRound {
+    fn hint(&mut self, pending: bool) -> bool {
+        if pending || *self != Self::Sleeping {
+            return false;
+        }
+        *self = Self::Hinted;
+        true
+    }
+
+    fn wake(&mut self, pending: bool) -> bool {
+        let early = !pending && *self == Self::Hinted;
+        *self = Self::Idle;
+        early
+    }
+}
+
+/// The thread's work: rounds asked for, rounds done, early timeout state.
+#[cfg(windows)]
+static SYNC_ROUNDS: (std::sync::Mutex<(u64, u64, EarlyRound)>, std::sync::Condvar) =
+    (std::sync::Mutex::new((0, 0, EarlyRound::Idle)), std::sync::Condvar::new());
+
+#[cfg(windows)]
+static EARLY_ON_WAIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+static EARLY_WAKES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// With VICTORY_HEAP_SYNC_ON_WAIT=1, try to start an early pass in the
+/// time spent waiting for title bytes. Called with the relay line held:
+/// never wait for the worker or acquire a second blocking lock here.
+#[cfg(windows)]
+pub(crate) fn hint_sync_heaps() {
+    if EARLY_ON_WAIT.get() != Some(&true) {
+        return;
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::pick("VICTORY_HEAP_SYNC_ON_WAIT") == Some(false) {
+        return;
+    }
+    let Ok(mut r) = SYNC_ROUNDS.0.try_lock() else { return };
+    let pending = r.0 != r.1;
+    if r.2.hint(pending) {
+        drop(r);
+        SYNC_ROUNDS.1.notify_all();
+    }
+}
 
 /// [`sync_heaps`], begun; done when it is dropped (with [`sync_aside`]), or
 /// when this returns.
@@ -217,6 +272,15 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
     STARTED.call_once(|| {
         let made = std::thread::Builder::new().name("victory-heap-sync".into()).spawn(|| {
             crate::cores::keep_on_fast_cores("victory-heap-sync");
+            let on_wait = *EARLY_ON_WAIT.get_or_init(|| {
+                // During a phase comparison the worker must stay available.
+                // Only the sender is gated, so any pending wake is consumed.
+                #[cfg(feature = "diagnostics")]
+                if crate::ab::bit("VICTORY_HEAP_SYNC_ON_WAIT").is_some() {
+                    return true;
+                }
+                std::env::var_os("VICTORY_HEAP_SYNC_ON_WAIT").is_some_and(|v| v == "1")
+            });
             // (The submitting thread waits for its rounds.)
             let mut priority = crate::cores::Priority::new();
             let rounds = || SYNC_ROUNDS.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -239,9 +303,19 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                         asked = r.0 != r.1;
                         continue;
                     };
+                    if on_wait {
+                        r.2 = EarlyRound::Sleeping;
+                    }
                     let (back, over) = SYNC_ROUNDS.1.wait_timeout(r, every).unwrap_or_else(|e| e.into_inner());
                     r = back;
                     asked = r.0 != r.1;
+                    // A numbered request that won the race takes precedence.
+                    // If it arrives after this decision, it gets its own pass:
+                    // only an asked round constructs Over below.
+                    if on_wait && r.2.wake(asked) && !over.timed_out() {
+                        EARLY_WAKES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        break;
+                    }
                     if over.timed_out() {
                         break;
                     }
@@ -525,6 +599,10 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    if EARLY_ON_WAIT.get() == Some(&true) {
+        let wakes = EARLY_WAKES.swap(0, std::sync::atomic::Ordering::Relaxed);
+        tracing::info!("early heap rounds woken by relay waits per frame (VICTORY_HEAP_SYNC_ON_WAIT=1): {:.2}", wakes as f64 / frames);
+    }
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -1618,6 +1696,32 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[cfg(windows)]
+    #[test]
+    fn early_heap_hint_needs_a_sleeping_worker_and_is_consumed_once() {
+        let mut state = EarlyRound::Idle;
+        assert!(!state.hint(false));
+        state = EarlyRound::Sleeping;
+        assert!(!state.hint(true));
+        assert!(state.hint(false));
+        assert!(!state.hint(false));
+        assert!(state.wake(false));
+        assert!(!state.wake(false));
+        assert!(!state.hint(false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn early_heap_hint_yields_to_numbered_work_and_cannot_survive_it() {
+        let mut state = EarlyRound::Sleeping;
+        assert!(state.hint(false));
+        assert!(!state.wake(true));
+        assert!(!state.wake(false));
+        state = EarlyRound::Sleeping;
+        assert!(!state.wake(false));
+        assert!(!state.hint(false));
+    }
 
     /// What newer titles pass; tests use it throughout, so that reading the
     /// placement stays inside the value.

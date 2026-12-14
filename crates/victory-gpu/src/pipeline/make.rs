@@ -171,13 +171,17 @@ impl Pending {
     }
 }
 
-/// Why a pipeline has no host pipeline (diagnostics): its shaders that do
-/// not translate, else "refused" or "being made"; `None` if it has one.
+/// Why the host pipeline is absent. Keep intentional omissions distinct from
+/// work waiting on a compiler. Borrow common reasons on the recording path.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn missing(p: &Pending) -> Option<String> {
+pub(crate) fn missing(p: &Pending) -> Option<std::borrow::Cow<'static, str>> {
+    use std::borrow::Cow;
+    if let Some(why) = p.left_out {
+        return Some(Cow::Borrowed(why));
+    }
     match p.made.get() {
         Some(Some(_)) => None,
-        None => Some("being made".into()),
+        None => Some(Cow::Borrowed("being made")),
         Some(None) => {
             let failed: Vec<String> = p
                 .shaders
@@ -185,11 +189,11 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
                 .filter(|s| matches!(s.translated.get(), Some(None)))
                 .map(|s| format!("{} {}", s.stage, s.hash))
                 .collect();
-            Some(if failed.is_empty() {
+            Some(Cow::Owned(if failed.is_empty() {
                 format!("refused {:?}", p.shaders)
             } else {
                 failed.join(" + ")
-            })
+            }))
         }
     }
 }
@@ -601,6 +605,27 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn excluded_pipelines_report_their_reason_without_queueing() {
+        let mut p = Pending::new(Vec::new(), None);
+        p.left_out = Some("deliberately excluded");
+        let p = Arc::new(p);
+        assert!(ready(&p).is_none());
+        assert_eq!(p.queue_state.load(Ordering::Relaxed), NOT_QUEUED);
+        assert!(matches!(missing(&p), Some(std::borrow::Cow::Borrowed("deliberately excluded"))));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn queued_and_rejected_pipelines_keep_distinct_reasons() {
+        let p = Pending::new(Vec::new(), None);
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        assert!(matches!(missing(&p), Some(std::borrow::Cow::Borrowed("being made"))));
+        assert!(p.made.set(None).is_ok());
+        assert_eq!(missing(&p).as_deref(), Some("refused []"));
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {

@@ -2647,6 +2647,27 @@ fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
 
+/// The local m-relay experiment. VICTORY_RELAY_EACH=1 lets the title
+/// observe a ready signal before the relay starts the next read-back.
+/// Only split the CPU's landing batch. GPU submissions stay unchanged.
+fn relay_each() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_RELAY_EACH") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_EACH").is_some_and(|v| v == "1"))
+}
+
+/// Keep every write before the first ready signal with it, and leave
+/// later flights and their texture read-backs in the pending line.
+fn relay_landing_count(line: &[Late], ready: usize, each: bool) -> usize {
+    if !each {
+        return ready;
+    }
+    line[..ready].iter().position(|item| matches!(item, Late::Signal(..))).map_or(ready, |i| i + 1)
+}
+
 /// For one plan of copies in the card's memory, with [`relay`]: `flags`
 /// holds, for every piece of every range of the plan, the copy, the
 /// piece's number in the copy and whether the compare flagged it there (or
@@ -2665,6 +2686,47 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> Vec<(usize, u32)> {
 #[cfg(test)]
 mod relay_tests {
     use super::{flagged_pieces, landable};
+
+    #[test]
+    fn relay_each_stops_at_the_first_ready_signal() {
+        use super::{Flight, Late, relay_landing_count};
+        use crate::queue::Written::Value;
+
+        let run = |fence| Late::Run(Flight {
+            number: fence,
+            fence,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            own: None,
+            texture_back_ranges: vec![(100, 108)],
+        });
+        let line = [run(5), Late::Write(0, Value(1), 4), Late::Signal(0, 1), run(6), Late::Signal(0, 2)];
+        let fences = [Some(5), None, None, Some(6), None];
+        assert_eq!(relay_landing_count(&line, landable(&fences, 4), true), 0);
+        assert_eq!(relay_landing_count(&line, landable(&fences, 5), true), 3);
+        let all = landable(&fences, 6);
+        assert_eq!(relay_landing_count(&line, all, false), all);
+        let cut = relay_landing_count(&line, all, true);
+        assert_eq!(cut, 3);
+        let rest = &line[cut..];
+        assert!(matches!(&rest[0], Late::Run(f) if f.texture_back_ranges == [(100, 108)]));
+        assert_eq!(relay_landing_count(rest, rest.len(), true), 2);
+    }
+
+    #[test]
+    fn relay_each_handles_consecutive_signals_and_short_ready_prefixes() {
+        use super::{Late, relay_landing_count};
+        use crate::queue::Written::Value;
+
+        let line = [Late::Write(0, Value(1), 4), Late::Signal(0, 1), Late::Signal(0, 2)];
+        assert_eq!(relay_landing_count(&[], 0, true), 0);
+        assert_eq!(relay_landing_count(&line, 1, true), 1);
+        assert_eq!(relay_landing_count(&line, 3, true), 2);
+        assert_eq!(relay_landing_count(&line[1..], 2, true), 1);
+        assert_eq!(relay_landing_count(&line[1..], 2, false), 2);
+    }
 
     /// Two flights and what follows each: nothing of the second lands
     /// before the card has run it, and nothing behind a flight lands
@@ -3464,6 +3526,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     if done(&line) {
         return;
     }
+    if why == WHY_READ {
+        crate::descriptor::hint_sync_heaps();
+    }
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
     let was_working = working(false);
@@ -3549,6 +3614,7 @@ fn relay_worker() {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
                 }
+                let n = relay_landing_count(&line.line, n, relay_each());
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
                 line.in_hand = items
@@ -8999,6 +9065,13 @@ impl Meter {
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
+        // Same sampling window as the caption. Do not poll the driver or
+        // request another set of counters for a live monitor.
+        #[cfg(feature = "diagnostics")]
+        tracing::info!(
+            "VIctory pulse frames={frames:.0} elapsed_us={} fps={fps:.3} ms={ms:.3} prep={cpu:.2} copy={copy_ms:.2} tex={texture_ms:.2} gpu_wait={gpu:.2} back={back_ms:.2} draws={draws:.0} dropped={dropped:.0} indirect={indirect:.0}",
+            elapsed.as_micros()
+        );
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -9226,8 +9299,17 @@ impl Meter {
             self.caption = Some(buffer);
         }
         let Some(caption) = &self.caption else { return };
-        let text = format!(" | VIctory {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame");
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
+        let summary = format!(
+            "VIctory 4 GB | {fps:.1} FPS · {ms:.1} ms | prep {cpu:.1} · GPU wait {gpu:.1} · back {back_ms:.1} ms | {draws:.0} draws"
+        );
+        let mut text: Vec<u16> = summary.encode_utf16().collect();
+        if !caption.is_empty()
+            && !caption.iter().copied().eq("VIctory".encode_utf16())
+            && !caption.iter().copied().eq("VIctory 4 GB".encode_utf16())
+        {
+            text.extend(" | ".encode_utf16());
+            text.extend_from_slice(caption);
+        }
         text.push(0);
         // Setting the text waits for the window's thread (a title thread,
         // which may not pump for a while), so a thread of ours does it and
@@ -10101,7 +10183,7 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             CLASS,
-            w!("VIctory"),
+            w!("VIctory 4 GB"),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

@@ -470,10 +470,13 @@ pub(crate) fn making() -> u64 {
     make::waiting()
 }
 
+#[cfg(all(windows, feature = "diagnostics"))]
+type DropReason = std::borrow::Cow<'static, str>;
+
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
 /// (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
-static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
+static DROPS: Mutex<Option<HashMap<DropReason, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -522,11 +525,11 @@ pub(crate) fn is_skipped(this: This) -> bool {
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn note_drop(this: This) {
     let why = if this.is_null() {
-        Some("no pipeline set".to_owned())
+        Some(std::borrow::Cow::Borrowed("no pipeline set"))
     } else {
         let p = pipeline(this);
         skipped_shader(p)
-            .map(|hash| format!("skipped shader {hash}"))
+            .map(|hash| std::borrow::Cow::Owned(format!("skipped shader {hash}")))
             .or_else(|| make::missing(&p.host))
     };
     if let Some(why) = why {
@@ -536,7 +539,8 @@ pub(crate) fn note_drop(this: This) {
 
 /// Counts a draw or dispatch dropped for `why` (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn note_why(why: String) {
+pub(crate) fn note_why(why: impl Into<DropReason>) {
+    let why = why.into();
     crate::capture::op(0, || format!("DROPPED {why}"));
     let mut drops = DROPS.lock().unwrap_or_else(|e| e.into_inner());
     *drops.get_or_insert_with(HashMap::new).entry(why).or_default() += 1;
@@ -544,9 +548,9 @@ pub(crate) fn note_why(why: String) {
 
 /// The drops counted since the last call, most first (diagnostics).
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn take_drops() -> Vec<(String, u64)> {
+pub(crate) fn take_drops() -> Vec<(DropReason, u64)> {
     let drops = DROPS.lock().unwrap_or_else(|e| e.into_inner()).take();
-    let mut drops: Vec<(String, u64)> = drops.into_iter().flatten().collect();
+    let mut drops: Vec<(DropReason, u64)> = drops.into_iter().flatten().collect();
     // Frame reports only show the first 40 reasons. Keep ties ordered so
     // a HashMap iteration order change cannot change which reasons appear.
     drops.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));

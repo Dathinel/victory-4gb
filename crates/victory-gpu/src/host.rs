@@ -9020,6 +9020,9 @@ struct Meter {
     frames: u32,
     interval_frames: u64,
     spacing: Option<spacing::Spacing>,
+    textures: spacing::TextureMeter,
+    #[cfg(feature = "diagnostics")]
+    omissions: spacing::Omissions,
     recorded: [u64; 3],
     skipped_indirect: u64,
     drawn: u64,
@@ -9037,6 +9040,9 @@ impl Meter {
             interval_frames: 0,
             spacing: (cfg!(feature = "diagnostics") || crate::switch::on("VICTORY_PULSE"))
                 .then(spacing::Spacing::default),
+            textures: spacing::TextureMeter::take(),
+            #[cfg(feature = "diagnostics")]
+            omissions: spacing::Omissions::default(),
             drawn: crate::draw::drawn(),
             recorded: crate::draw::recorded_commands(),
             skipped_indirect: 0,
@@ -9177,12 +9183,23 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
+        // take_drops drains the map every second. Accumulate every reason,
+        // including those outside the short list printed with the FPS line.
+        #[cfg(feature = "diagnostics")]
+        for (why, n) in &drops {
+            self.omissions.add(why, *n);
+        }
         let interval = now.duration_since(self.logged);
         if interval >= std::time::Duration::from_secs(5) {
             self.logged = now;
             let interval_frames = std::mem::take(&mut self.interval_frames);
             let interval_us = interval.as_micros();
-            let spacing = self.spacing.as_mut().map(spacing::Spacing::report).unwrap_or_default();
+            let mut spacing = self.spacing.as_mut().map(spacing::Spacing::report).unwrap_or_default();
+            if self.spacing.is_some() {
+                self.textures.append(&mut spacing);
+                #[cfg(feature = "diagnostics")]
+                self.omissions.append(&mut spacing);
+            }
             let totals = crate::draw::recorded_commands();
             let commands: [u64; 3] = std::array::from_fn(|i| totals[i].wrapping_sub(self.recorded[i]));
             self.recorded = totals;
@@ -9333,7 +9350,7 @@ impl Meter {
         }
         let Some(caption) = &self.caption else { return };
         let summary = format!(
-            "VIctory 4 GB | {fps:.1} FPS · {ms:.1} ms | prep {cpu:.1} · GPU wait {gpu:.1} · back {back_ms:.1} ms | {draws:.0} draws | Dathi Build v10"
+            "VIctory 4 GB | {fps:.1} FPS · {ms:.1} ms | prep {cpu:.1} · GPU wait {gpu:.1} · back {back_ms:.1} ms | {draws:.0} draws | Dathi Build v13"
         );
         let mut text: Vec<u16> = summary.encode_utf16().collect();
         if !caption.is_empty()

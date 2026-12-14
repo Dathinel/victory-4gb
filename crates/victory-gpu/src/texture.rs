@@ -1571,10 +1571,13 @@ impl Staging {
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
-    }
+    drop(take_staging(resource));
+}
+
+/// Unpublish the upload immediately. Its last reference can be dropped
+/// later, after releasing the map and the registry of live textures.
+pub(crate) fn take_staging(resource: This) -> Option<Arc<Staging>> {
+    STAGING.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(&(resource as usize))
 }
 
 /// Where a staged title texture's memory is: address and bytes.

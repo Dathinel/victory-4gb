@@ -1830,6 +1830,23 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+/// The fixed limit on host copies of title-filled textures, in bytes.
+/// An explicit zero closes the queue. An absent limit uses the DXGI policy.
+#[cfg(windows)]
+pub(crate) fn texture_limit() -> Option<u64> {
+    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
+        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
+    })
+}
+
+/// Includes the tiles of copies made level by level, whose own bytes count as zero.
+#[cfg(windows)]
+pub(crate) fn texture_filled() -> u64 {
+    KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total()
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
@@ -1839,17 +1856,9 @@ fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
 /// which ended runs 20 and 24.
 #[cfg(windows)]
 pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
-    use std::sync::atomic::Ordering::Relaxed;
     const WITHOUT_BUDGET: u64 = 4 << 30;
-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    let limit = *LIMIT.get_or_init(|| {
-        let mb = std::env::var("VICTORY_TEXTURE_BUDGET_MB").ok()?;
-        mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
-    });
-    // (With the tiles of the copies made level by level, whose own bytes
-    // count as none: `crate::tiles`.)
-    let filled = KINDS[1].load(Relaxed) + crate::tiles::given_total();
-    if let Some(limit) = limit {
+    let filled = texture_filled();
+    if let Some(limit) = texture_limit() {
         return filled < limit;
     }
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
@@ -2154,6 +2163,52 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// First possible address of the next chunk, or zero to begin a new sweep.
+#[cfg(any(windows, test))]
+fn sweep_cursor(scanned: Option<usize>, last: Option<usize>) -> usize {
+    match (scanned, last) {
+        (Some(at), Some(end)) if at < end => at + 1,
+        _ => 0,
+    }
+}
+
+/// Extra work in one ordinary sweep when the fixed texture limit closes
+/// the queue while DXGI still leaves enough room to keep copies for minutes.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct BudgetSweep {
+    quota: u64,
+    charged: u64,
+    copies: u32,
+}
+
+#[cfg(any(windows, test))]
+impl BudgetSweep {
+    fn new(limit: Option<u64>, filled: u64) -> Self {
+        let Some(limit) = limit.filter(|&n| n != 0 && filled >= n) else {
+            return Self::default();
+        };
+        // Aim just below the limit. Room is checked at most every 32 MiB
+        // during an upload pass, so allow at most one such batch per sweep.
+        let headroom = (limit / 32).min(16 << 20);
+        let quota = (filled - (limit - headroom)).min(32 << 20);
+        Self { quota, ..Self::default() }
+    }
+
+    fn active(&self) -> bool {
+        self.copies < 512 && self.charged < self.quota
+    }
+
+    fn charge(&mut self, bytes: u64) -> bool {
+        if !self.active() || bytes == 0 || bytes > self.quota - self.charged {
+            return false;
+        }
+        self.charged += bytes;
+        self.copies += 1;
+        true
+    }
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2209,9 +2264,21 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // Keep the DXGI pressure sweep and explicit KEEP policies unchanged.
+    // Only shorten the long retention time in the regular rotating scan.
+    static BUDGET_SWEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mut extra = if keep && idle_ms >= 60_000 && most == u64::MAX
+        && *BUDGET_SWEEP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BUDGET_SWEEP").is_some_and(|v| v == "1"))
+    {
+        BudgetSweep::new(texture_limit(), texture_filled())
+    } else {
+        BudgetSweep::default()
+    };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
-    let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    let (mut bytes, mut first) = (0u64, None);
+    let mut detached = Vec::new();
+    let mut uploads = Vec::new();
     let all = textures();
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
@@ -2241,35 +2308,42 @@ pub(crate) fn let_go_idle() {
         PART
     };
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
-    let mut looked = 0;
+    let mut scanned = None;
     let began = std::time::Instant::now();
     for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
-        looked += 1;
-        if part == PART {
-            FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
-        }
+        scanned = Some(at);
         // SAFETY: a texture leaves the table before it is freed, under the
         // lock held here (`Drop for Resource`).
         let r = unsafe { &*(at as *const Resource) };
         // (Without its lock first: most were used lately or have none.)
         let used = r.host.used.load(Relaxed);
-        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, idle_ms, IDLE_FRAMES) || crate::texture::host_wrote(at) {
+        let age = if extra.active() { 5_000 } else { idle_ms };
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, age, IDLE_FRAMES) || crate::texture::host_wrote(at) {
             continue;
         }
         let gone = {
             let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
             let idle = made.as_ref().is_some_and(|(host, _)| {
-                crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
+                let used = r.host.used.load(Relaxed);
+                crate::host::long_ago(used, age, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
+                    // Only charge an extra retirement, after the same age and
+                    // reference checks as the normal sweep. Tiled copies have
+                    // host.bytes == 0 even when they hold mapped tiles.
+                    && (age == idle_ms
+                        || crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
+                        || extra.charge(host.tiled.as_ref().map_or(host.bytes, |t| t.given_bytes())))
             });
             if idle {
                 // Under the lock: the next use must not find the staging
                 // state of the texture let go (it says "uploaded").
-                crate::texture::unstage(at as This);
+                if let Some(upload) = crate::texture::take_staging(at as This) {
+                    uploads.push(upload);
+                }
                 r.host.wanted.store(u32::MAX, Relaxed);
                 made.take()
             } else {
@@ -2278,19 +2352,38 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
-            KINDS[2].fetch_add(1, Relaxed);
-            KINDS[3].fetch_add(host.bytes, Relaxed);
-            went += 1;
             bytes += host.bytes;
             if first.is_none() {
                 first = Some(at);
             }
-            crate::host::retire(host);
+            detached.push(host);
         }
+    }
+    if part == PART {
+        // Publish once under the table lock. An exact multiple of PART,
+        // or deletion of the remaining tail, must not strand the cursor.
+        FROM.store(sweep_cursor(scanned, all.last().copied()), Relaxed);
+    }
+    drop(all);
+    // The staging entries are already gone. Return upload pieces and
+    // retire GPU resources without holding the texture registry lock.
+    drop(uploads);
+    let went = detached.len() as u64;
+    if went != 0 {
+        KINDS[2].fetch_add(went, Relaxed);
+        KINDS[3].fetch_add(bytes, Relaxed);
+        crate::host::retire_batch(detached);
     }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
+    if extra.quota != 0 {
+        // Retired copies may still be in flight. Only room() admits uploads.
+        tracing::info!(
+            quota_bytes = extra.quota, retired_bytes = extra.charged, retired_copies = extra.copies,
+            sweep_us = began.elapsed().as_micros() as u64, "texture budget sweep"
+        );
+    }
     if went > 0 {
         crate::host::trail(|| {
             format!(
@@ -3525,6 +3618,47 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn the_texture_sweep_wraps_after_full_chunks_and_disappearing_tails() {
+        assert_eq!(sweep_cursor(Some(100), Some(101)), 101);
+        assert_eq!(sweep_cursor(Some(100), Some(100)), 0);
+        assert_eq!(sweep_cursor(None, Some(99)), 0);
+        assert_eq!(sweep_cursor(None, None), 0);
+        assert_eq!(sweep_cursor(Some(usize::MAX), Some(usize::MAX)), 0);
+    }
+
+    #[test]
+    fn a_fixed_texture_budget_sweep_requires_a_closed_queue_and_a_nonzero_limit() {
+        const MIB: u64 = 1 << 20;
+        let limit = Some(600 * MIB);
+        assert!(!BudgetSweep::new(None, u64::MAX).active());
+        assert!(!BudgetSweep::new(Some(0), MIB).active());
+        assert!(!BudgetSweep::new(limit, 600 * MIB - 1).active());
+        assert_eq!(BudgetSweep::new(limit, 600 * MIB).quota, 16 * MIB);
+        assert_eq!(BudgetSweep::new(limit, 610 * MIB).quota, 26 * MIB);
+        assert_eq!(BudgetSweep::new(limit, u64::MAX).quota, 32 * MIB);
+        assert_eq!(BudgetSweep::new(Some(64 * MIB), 64 * MIB).quota, 2 * MIB);
+    }
+
+    #[test]
+    fn the_extra_sweep_stays_within_both_limits() {
+        const MIB: u64 = 1 << 20;
+        let mut sweep = BudgetSweep::new(Some(600 * MIB), 600 * MIB);
+        assert!(!sweep.charge(0));
+        assert!(!sweep.charge(16 * MIB + 1));
+        assert!(sweep.charge(12 * MIB));
+        assert!(!sweep.charge(5 * MIB));
+        assert!(sweep.charge(4 * MIB));
+        assert!(!sweep.charge(1));
+        assert_eq!((sweep.copies, sweep.charged), (2, 16 * MIB));
+        let mut tiny = BudgetSweep::new(Some(600 * MIB), 600 * MIB);
+        for _ in 0..512 {
+            assert!(tiny.charge(4096));
+        }
+        assert!(!tiny.charge(4096));
+        assert_eq!((tiny.copies, tiny.charged), (512, 2 * MIB));
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

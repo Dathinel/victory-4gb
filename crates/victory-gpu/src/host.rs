@@ -460,15 +460,28 @@ pub(crate) fn submissions() -> (u64, u64) {
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
+    retire_counted(object, 1);
+}
+
+/// Use a single submission watermark after the last removal, so every
+/// member is kept at least as long as if it had retired separately.
+pub(crate) fn retire_batch<T: Send + 'static>(objects: Vec<T>) {
+    if !objects.is_empty() {
+        let n = objects.len() as u64;
+        retire_counted(objects, n);
+    }
+}
+
+fn retire_counted<T: 'static>(object: T, n: u64) {
     // (Those the title made and the host has not begun get the next numbers.)
     let queued = crate::queue::queued();
     let started = STARTED.load(Ordering::Acquire) + queued;
     if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        RETIREMENTS[0].fetch_add(n, Ordering::Relaxed);
         drop(object);
         return;
     }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
+    RETIREMENTS[1].fetch_add(n, Ordering::Relaxed);
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())

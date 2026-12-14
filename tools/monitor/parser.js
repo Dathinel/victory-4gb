@@ -8,7 +8,7 @@
     const WINDOW_MS = 1500;
     const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
     const STAMP = /\b\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)/;
-    const RELEVANT = /ms\/frame|texture aliases per frame:|textures picked by index, the queue:|recording per frame|after a present |the card's clock per frame|the card's own stamps per frame|copies in the card's memory|indirect mesh dispatches|waits for every earlier shader write|reused global UAV waits per frame|GPU timing coverage per frame|kinds together:|preparing per frame, the submitting thread|video memory as the system counts it|card memory, the system's count|shader writes looked for on the CPU|steps done on the card instead of waiting|shader:?\s+does not translate|A\/B phase|VIctory pulse /i;
+    const RELEVANT = /ms\/frame|mesh runs per frame:|VICTORY_CARD_HASH_BATCH:|texture aliases per frame:|textures picked by index, the queue:|recording per frame|after a present |the card's clock per frame|the card's own stamps per frame|copies in the card's memory|indirect mesh dispatches|waits for every earlier shader write|reused global UAV waits per frame|GPU timing coverage per frame|kinds together:|preparing per frame, the submitting thread|video memory as the system counts it|card memory, the system's count|shader writes looked for on the CPU|steps done on the card instead of waiting|shader:?\s+does not translate|A\/B phase|VIctory pulse /i;
 
     function number(value) {
         if (value == null || value === '') return null;
@@ -120,6 +120,20 @@
     }
 
     function telemetry(line) {
+        // The two counts always travel together. Ratios cover only these
+        // eligible bounded calls, not every indirect operation on the GPU.
+        if (line.includes('mesh runs per frame:')) {
+            const match = /mesh runs per frame: (\d+(?:\.\d+)?) ExecuteIndirect calls, (\d+(?:\.\d+)?) further bounded records appended\b/.exec(line);
+            if (!match) return null;
+            const meshCalls = number(match[1]), meshAppended = number(match[2]);
+            const total = meshCalls + meshAppended;
+            if (!(meshCalls > 0) || meshAppended === null || !Number.isFinite(total)) return null;
+            return { meshCalls, meshAppended, meshReduced: meshAppended / total * 100 };
+        }
+        if (line.includes('VICTORY_CARD_HASH_BATCH:')) {
+            const hashJoined = read(line, /VICTORY_CARD_HASH_BATCH: (\d+(?:\.\d+)?) fewer pre-submission dispatches per frame\b/);
+            return hashJoined === null ? null : { hashJoined };
+        }
         if (line.includes('texture aliases per frame:')) {
             const m = /texture aliases per frame: ([\d.]+) copies, ([\d.]+) direct, ([\d.]+) MiB staged, ([\d.]+) reused, ([\d.]+) skips after a source read, ([\d.]+) extra refreshes\b/.exec(line);
             if (!m) return null;

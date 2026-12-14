@@ -42,6 +42,8 @@ const fields = [
   ['directCS','Cómputo directo / cuadro',1],['indirectCS','Cómputo indirecto / cuadro',1],
   ['indirectGraphics','Gráficos indirectos / cuadro',1],['indirectRecorded','Indirectos grabados / cuadro',1],
   ['indirectSkipped','Indirectos omitidos / cuadro',1],['indirectPct','Indirectos grabados · %',2],
+  ['meshCalls','Llamadas de malla agrupables / cuadro',2],['meshAppended','Registros de malla anexados / cuadro',2],
+  ['meshReduced','Llamadas ahorradas en lotes de malla · %',2],['hashJoined','Envíos de hash evitados / cuadro',1],
   ['indirect','Omitidos / cuadro · pulso',0],['pending','Pipelines en preparación',0,-1],
   ['requestedGroups','Grupos de malla pedidos / cuadro',0],['emptied','Registros sin presupuesto / cuadro',2,-1],
   ['clamps','Validaciones de indirectos / cuadro',0],['groupWaits','Esperas por barreras / cuadro',0],
@@ -497,6 +499,18 @@ function commandLanes(r){
   if(num(r.directCS)&&num(r.indirectCS))
     add('Cómputo por cuadro',f(r.directCS+r.indirectCS,0)+' llamadas',f(r.indirectCS,0)+' indirectas · '+f(r.directCS,0)+' directas',
       r.indirectCS,r.directCS+r.indirectCS,'#baabff');
+  if(num(r.meshCalls)&&num(r.meshAppended)&&num(r.meshReduced))
+    add('Mallas agrupadas',f(r.meshReduced,1)+' % menos llamadas',
+        f(r.meshCalls,1)+' emitidas · '+f(r.meshAppended,1)+' agrupadas / cuadro',
+        r.meshReduced,100,'#77dfca');
+  if(num(r.hashJoined)&&num(r.hashPasses)&&r.hashJoined+r.hashPasses>0)
+    add('Comprobación de búferes',f(r.hashJoined,1)+' envíos evitados',
+        f(r.hashPasses,0)+' pasadas de hash por cuadro',
+        r.hashJoined,r.hashPasses+r.hashJoined,'#b9aaff');
+  if(num(r.clamps)&&r.clamps>0&&num(r.reusedClamp)&&r.reusedClamp>0&&r.reusedClamp<=r.clamps)
+    add('Validación de indirectos',f(100*r.reusedClamp/r.clamps,1)+' % con espera previa',
+        f(r.reusedClamp,1)+' de '+f(r.clamps,0)+' lotes por cuadro',
+        r.reusedClamp,r.clamps,'#83bdff');
   if(num(r.timedTotal)&&num(r.timedIndirect))
     add('Perfil GPU · indirectos',f(r.timedIndirect)+' ms',f(r.timedTotal)+' ms en total · validación '+f(r.timedClamp)+' ms',
       r.timedIndirect,r.timedTotal,'#ffc17b');

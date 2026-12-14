@@ -165,6 +165,15 @@ test('missing intervals and independently sampled NVIDIA counters remain distinc
   assert.equal(run("reset('blank','file');snapshot()"),undefined);
   assert.equal(run('nvHistory.length'),0);
 });
+test('the three batch meters have separate denominators and no inferred zero',()=>{
+  const {run}=dashboard();
+  const lanes=run('commandLanes({meshCalls:40,meshAppended:60,meshReduced:60,clamps:80,reusedClamp:10,hashJoined:20,hashPasses:60})');
+  assert.deepEqual(Array.from(lanes,l=>l.value),[60,25,12.5]);
+  assert.equal(run('commandLanes({meshAppended:60,hashPasses:60,reusedClamp:33}).length'),0);
+  assert.equal(run('commandLanes({meshCalls:60,meshAppended:0,meshReduced:0})[0].value'),0);
+  assert.equal(run('commandLanes({reusedClamp:9,clamps:8}).length'),0);
+});
+
 test('idle time and direct copies keep their own denominators in the panel',()=>{
   const {run}=dashboard();
   const lanes=run('commandLanes({idle:5,prepIdle:4,titleIdle:1,aliasCopies:160,aliasDirect:140,aliasDirectPct:87.5,aliasStaged:2})');

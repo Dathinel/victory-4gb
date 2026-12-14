@@ -20,6 +20,23 @@ const fills = 'steps done on the card instead of waiting for flights, per frame 
 const pulse = 'VIctory pulse frames=16 elapsed_us=1010833 fps=15.828 ms=63.177 prep=48.20 copy=16.22 tex=5.47 gpu_wait=0.15 back=11.00 draws=3400 dropped=88 indirect=490';
 const fail = 'shader does not translate; its pipelines\' draws are dropped stage="compute" hash=02384a60fda6f2d0 error=unsupported';
 
+test('mesh groups require paired counts, preserve zero, and never leak to another interval', () => {
+    const p = new Parser();
+    const count = (calls, extra) => 'mesh runs per frame: '+calls+' ExecuteIndirect calls, '+extra+' further bounded records appended';
+    p.push(log(0,count('100.00','25.00')) + log(10,summary) +
+        log(19,'VICTORY_CARD_HASH_BATCH: 67.5 fewer pre-submission dispatches per frame'));
+    assert.equal(p.rows[0].meshReduced,20);
+    assert.equal(p.rows[0].hashJoined,67.5);
+    p.push(log(5000,summary) + log(5021,count(407.5,0)));
+    assert.equal(p.rows[1].meshCalls,407.5);
+    assert.equal(p.rows[1].meshReduced,0);
+    assert.equal(p.rows[1].hashJoined,undefined);
+    p.push(log(10000,summary) + log(10001,count(0,4)) + log(10002,count('1..2',3)) +
+        log(10003,count(2,'-33')) + log(10004,count(3,'NaN')) + log(11999,count(30,10)));
+    assert.equal(p.rows[2].meshReduced,undefined);
+    assert.equal(p.rows[0].meshAppended,25);
+});
+
 test('script loads without Node globals and consumes partial ANSI and CRLF one character at a time', () => {
     const browser = {};
     vm.runInNewContext(fs.readFileSync(require.resolve('./parser.js'), 'utf8'), browser);

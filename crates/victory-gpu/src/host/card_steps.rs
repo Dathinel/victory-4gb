@@ -158,6 +158,14 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         });
                     }
                 }
+                // Texture read-backs reach title memory only when the flight
+                // lands. No buffer on the card can supply those bytes yet.
+                out.extend(flight.texture_back_ranges.iter().map(|&(from, to)| Writer {
+                    shadow: None,
+                    from,
+                    to,
+                    copy: false,
+                }));
                 out.extend(flight.own.iter().flat_map(Taken::copied));
             }
             Late::Write(at, _, bytes) => out.push(Writer {
@@ -1151,6 +1159,44 @@ mod tests {
     fn what_no_host_copy_holds_is_refused() {
         let writers = [Writer { shadow: None, from: 100, to: 108, copy: false }];
         assert!(holder(&writers, 104, 120).is_err());
+    }
+
+    fn texture_writers() -> Vec<Writer> {
+        writers(&[Late::Run(Flight {
+            number: 1,
+            fence: 1,
+            lists: Vec::new(),
+            order: Vec::new(),
+            card: None,
+            back: Vec::new(),
+            own: None,
+            texture_back_ranges: vec![(100, 108), (116, 124)],
+        })])
+    }
+
+    #[test]
+    fn texture_readbacks_refuse_overlapping_fills() {
+        let pending = texture_writers();
+        assert_eq!(pending.len(), 2);
+        assert!(pending.iter().all(|w| w.shadow.is_none() && !w.copy));
+        for (from, to) in [(99, 101), (100, 108), (107, 109), (117, 118), (99, 125)] {
+            assert_eq!(
+                holder(&pending, from, to).err(),
+                Some("a read-back or a value behind a flight is written there"),
+                "{from}..{to}"
+            );
+        }
+    }
+
+    #[test]
+    fn texture_readbacks_leave_adjacent_ranges_free() {
+        let pending = texture_writers();
+        let spans: Vec<_> = pending.iter().map(|w| (w.from, w.to)).collect();
+        assert_eq!(spans, [(100, 108), (116, 124)]);
+        // Use the overlap check from holder without looking up a GPU buffer.
+        for range in [(99, 100), (108, 116), (124, 125)] {
+            assert!(!spans.iter().any(|&span| meet(span, range)), "{range:?}");
+        }
     }
 
     /// Reads are all before writes, between two buffers and within one, and

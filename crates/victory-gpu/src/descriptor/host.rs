@@ -31,6 +31,14 @@ impl Slots {
         }
     }
 
+    /// A missing word gives no information. Only a clear bit lets a
+    /// table reader skip the queue lock.
+    fn may_contain(&self, slot: u32) -> bool {
+        self.0.get(slot as usize / 64).is_none_or(|bits| {
+            bits.load(std::sync::atomic::Ordering::Acquire) & (1 << (slot % 64)) != 0
+        })
+    }
+
     /// Whether it was there.
     fn remove(&self, slot: u32) -> bool {
         use std::sync::atomic::Ordering::{AcqRel, Acquire};
@@ -194,6 +202,8 @@ pub(crate) struct HostHeap {
     /// table; one a shader picks by a computed index is brought up to date
     /// from here ([`HostHeap::texture_slots_due`]).
     textures: Mutex<TextureQueue>,
+    /// Read-only handle to the queue's optional membership hints.
+    queued_textures: Option<std::sync::Arc<Slots>>,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -918,6 +928,13 @@ fn tabled_out() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_TEXTURES").is_none_or(|v| v != "1"))
 }
 
+/// Inspired by ImTaneax/VIctory-RTX3050-4gb, commit de30f88687931d1d4b3c9e72d96b26e5312b513e.
+/// VICTORY_TABLED_BITS=1 skips taking the queue lock for known-empty slots.
+fn tabled_bits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_BITS").is_some_and(|v| v == "1"))
+}
+
 /// What the queue of textures picked by index knows of a title slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Waiting {
@@ -947,6 +964,10 @@ struct Waiting {
 #[derive(Default)]
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
+    /// Only queue writers change these bits, under the same mutex as
+    /// `slots`. Publish before inserting and clear after removing. A
+    /// racing reader seeing a set bit always checks the map under lock.
+    membership: Option<std::sync::Arc<Slots>>,
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
@@ -955,6 +976,13 @@ pub(crate) struct TextureQueue {
 }
 
 impl TextureQueue {
+    fn with_membership(count: Option<usize>) -> Self {
+        Self {
+            membership: count.map(|n| std::sync::Arc::new(Slots::new(n))),
+            ..Self::default()
+        }
+    }
+
     /// A texture view was written into slot `index` in `frame`, due from
     /// frame `due`. `seen`: it was not written, a draw or the pass made
     /// the host slot from a view the queue may hold already, which then
@@ -963,13 +991,27 @@ impl TextureQueue {
         if seen && self.slots.contains_key(&index) {
             return;
         }
+        self.insert(index, frame, due);
+    }
+
+    /// New writes, remaps and requeues all come through here.
+    fn insert(&mut self, index: u32, frame: u64, due: u64) {
         self.writes += 1;
         let write = self.writes;
+        if let Some(bits) = &self.membership {
+            bits.put(index);
+        }
         self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
 
-    fn remove(&mut self, index: u32) {
-        self.slots.remove(&index);
+    fn remove(&mut self, index: u32) -> bool {
+        if self.slots.remove(&index).is_none() {
+            return false;
+        }
+        if let Some(bits) = &self.membership {
+            bits.remove(index);
+        }
+        true
     }
 
     /// Up to `max` slots due at `frame`, each with its write number, in
@@ -1023,7 +1065,7 @@ impl TextureQueue {
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
         if self.same(index, write).is_some() {
-            self.slots.remove(&index);
+            self.remove(index);
         }
     }
 
@@ -1126,10 +1168,8 @@ impl TextureQueue {
     /// written now, whatever was known of it (a pass at work on it does
     /// not take it out).
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
-        self.writes += 1;
-        let write = self.writes;
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
-        self.slots.insert(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+        self.insert(index, frame, due);
     }
 
     /// Bytes of slot `index`'s memory that were mapped at its last upload
@@ -1624,6 +1664,9 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
+        let textures = TextureQueue::with_membership(
+            (!sampler && tabled_out() && tabled_bits()).then_some(count as usize),
+        );
         let h = HostHeap {
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
@@ -1651,7 +1694,8 @@ impl HostHeap {
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
-            textures: Mutex::default(),
+            queued_textures: textures.membership.clone(),
+            textures: Mutex::new(textures),
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
@@ -2638,9 +2682,9 @@ impl HostHeap {
         // Once per slot and frame: tables are read by every draw.
         if old != now | TABLED_READ {
             stamp.store(now | TABLED_READ, Relaxed);
-            if tabled_out() {
+            if tabled_out() && self.queued_textures.as_ref().is_none_or(|bits| bits.may_contain(index)) {
                 let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-                if textures.slots.remove(&index).is_some() {
+                if textures.remove(index) {
                     TABLED_WRITES[1].fetch_add(1, Relaxed);
                 }
             }
@@ -5524,6 +5568,77 @@ mod tests {
             // SAFETY: a live buffer.
             assert_eq!(width(&v), unsafe { copy.buffer.GetDesc() }.Width);
         }
+    }
+
+    #[test]
+    fn queue_membership_tracks_writes_remaps_and_requeues() {
+        let mut q = TextureQueue::with_membership(Some(65));
+        let bits = q.membership.clone().unwrap();
+        assert!(!bits.may_contain(63));
+        assert!(bits.may_contain(128)); // Missing word: use the locked path.
+        q.written(63, 1, 1, false);
+        q.changed(64, 1, 2);
+        q.requeue(&[0, 1], 1);
+        assert_eq!(bits.all(|_| true), [0, 1, 63, 64]);
+        let write = q.slots[&63].write;
+        q.written(63, 2, 2, true);
+        assert_eq!(q.slots[&63].write, write);
+        q.hold(63, write, 10);
+        assert!(bits.may_contain(63));
+        assert_eq!(q.room(3), 1);
+        q.done(63, write);
+        assert!(!bits.may_contain(63));
+        assert!(q.remove(64));
+        assert!(!q.remove(64));
+        assert_eq!(bits.all(|_| true), [0, 1]);
+        q.requeue(&[63, 64], 3);
+        assert_eq!(bits.all(|_| true), [0, 1, 63, 64]);
+    }
+
+    #[test]
+    fn stale_texture_completion_keeps_the_replacement_visible() {
+        let mut q = TextureQueue::with_membership(Some(8));
+        q.written(5, 1, 1, false);
+        let old = q.slots[&5].write;
+        let bits = q.membership.clone().unwrap();
+        let queue = Mutex::new(q);
+        std::thread::scope(|scope| {
+            // Another thread replaces the view before the old upload lands.
+            scope.spawn(|| {
+                let mut q = queue.lock().unwrap();
+                assert!(q.remove(5));
+                q.changed(5, 2, 3);
+            });
+        });
+        assert!(bits.may_contain(5));
+        let mut q = queue.lock().unwrap();
+        q.done(5, old);
+        assert!(bits.may_contain(5));
+        assert_ne!(q.slots[&5].write, old);
+        assert!(q.remove(5));
+        assert!(!bits.may_contain(5));
+    }
+
+    #[test]
+    fn table_reads_with_membership_keep_the_same_queue_order() {
+        let mut plain = TextureQueue::with_membership(None);
+        let mut tracked = TextureQueue::with_membership(Some(128));
+        assert!(plain.membership.is_none());
+        for q in [&mut plain, &mut tracked] {
+            q.written(3, 1, 4, false);
+            q.changed(3, 2, 6);
+            q.changed(4, 2, 3);
+            q.requeue(&[7, 63, 64], 2);
+            for index in [2, 4, 4, 7, 65] {
+                if q.membership.as_ref().is_none_or(|bits| bits.may_contain(index)) {
+                    q.remove(index);
+                }
+            }
+        }
+        assert_eq!(tracked.slots, plain.slots);
+        assert_eq!(tracked.slots[&3].due, 4);
+        assert_eq!(tracked.due(4, 8), plain.due(4, 8));
+        assert_eq!(tracked.membership.unwrap().all(|_| true), [3, 63, 64]);
     }
 
     /// The queue of textures picked by index serves the slots looked at

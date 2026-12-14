@@ -127,7 +127,8 @@ struct Journal {
     parts: std::collections::HashMap<usize, [u64; PARTS], std::hash::BuildHasherDefault<PageHash>>,
     /// Page ranges asked ahead for a submission's refreshes ([`ask_ahead`])
     /// and the asking that did: `writes` answers for a range inside one
-    /// from the journal, without another kernel call.
+    /// from the journal, without another kernel call. Ordered by start
+    /// and strictly increasing in end, see [`record_ahead`].
     ahead: Vec<(usize, usize)>,
     ahead_asked: u64,
     /// The ahead asking stands for a whole submission ([`ask_once`]): no
@@ -162,6 +163,50 @@ fn journal_mut() -> std::sync::RwLockWriteGuard<'static, Journal> {
         return j;
     }
     waited(2, || JOURNAL.write().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Avoid building another list of page ranges at every refresh flush
+/// while the submission's own asking stands. Read the same flag that
+/// ask_ahead checks, including after an early ask_once_end.
+pub(crate) fn kept() -> bool {
+    journal().kept
+}
+
+/// A single successful asking must enclose the whole range. In particular,
+/// two adjacent kernel calls are not evidence of one call across the seam.
+/// The last eligible start also has the furthest end.
+fn covered_ahead(runs: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let Some((&(start, end), tail)) = runs.split_first() else { return false };
+    if first < start || last <= end {
+        return first >= start;
+    }
+    if tail.len() < 8 {
+        return tail.iter().any(|&(a, b)| a <= first && last <= b);
+    }
+    let n = tail.partition_point(|&(a, _)| a <= first);
+    n != 0 && last <= tail[n - 1].1
+}
+
+/// Drop only contained ranges. ask_run supplies sorted starts, so most
+/// insertions append. ask_rest may fill earlier gaps in any order.
+fn record_ahead(runs: &mut Vec<(usize, usize)>, first: usize, last: usize) {
+    if runs.last().is_none_or(|&(a, _)| a < first) {
+        if runs.last().is_none_or(|&(_, b)| b < last) {
+            runs.push((first, last));
+        }
+        return;
+    }
+    let at = runs.partition_point(|&(a, _)| a < first);
+    if (at != 0 && runs[at - 1].1 >= last) || (runs[at].0 == first && runs[at].1 >= last) {
+        return;
+    }
+    let count = runs[at..].partition_point(|&(_, b)| b <= last);
+    if count == 0 {
+        runs.insert(at, (first, last));
+    } else {
+        runs[at] = (first, last);
+        runs.drain(at + 1..at + count);
+    }
 }
 
 /// Since the last line: waits and nanoseconds of waiting, of all threads, for
@@ -568,15 +613,17 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
     for &(start, end) in ranges {
-        if start >= end || published(start, end) || refused_as_view(start, end) {
+        if start >= end {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+        if !covered_ahead(&ahead, first, last)
+            && !published(start, end)
+            && !refused_as_view(start, end)
             && let Some(pages) = kernel_written(first, last)
         {
             written.extend(pages);
-            ahead.push((first, last));
+            record_ahead(&mut ahead, first, last);
         }
     }
     note_hot(&written);
@@ -648,7 +695,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
     if let Some(pages) = kernel_written(first, last) {
         written.extend(pages);
-        asked.push((first, last));
+        record_ahead(asked, first, last);
         return;
     }
     let (a, b) = pieces.split_at(pieces.len() / 2);
@@ -664,9 +711,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    covered_ahead(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -679,7 +724,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| covered_ahead(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -778,7 +823,7 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
     let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
+    if !known && !covered_ahead(&j.ahead, first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
@@ -3238,6 +3283,43 @@ fn writable(at: usize) -> bool {
 #[cfg(test)]
 mod parts_tests {
     use super::*;
+
+    #[test]
+    fn coverage_still_needs_one_asking_across_a_boundary() {
+        let mut runs = Vec::new();
+        for (a, b) in [(1, 4), (4, 7), (6, 10), (14, 16), (18, 20), (2, 3)] {
+            record_ahead(&mut runs, a, b);
+        }
+        assert!(covered_ahead(&runs, 4, 7));
+        assert!(!covered_ahead(&runs, 3, 5));
+        assert!(!covered_ahead(&runs, 5, 8));
+        record_ahead(&mut runs, 1, 10);
+        assert_eq!(runs, [(1, 10), (14, 16), (18, 20)]);
+        assert!(covered_ahead(&runs, 3, 8));
+    }
+
+    #[test]
+    fn coverage_matches_linear_lookup_after_every_insertion() {
+        let mut seed = 47u32;
+        for _ in 0..12 {
+            let mut runs = Vec::new();
+            let mut original = Vec::new();
+            for _ in 0..40 {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let a = seed as usize % 30;
+                let b = a + 1 + (seed as usize >> 16) % 6;
+                original.push((a, b));
+                record_ahead(&mut runs, a, b);
+                assert!(runs.windows(2).all(|p| p[0].0 < p[1].0 && p[0].1 < p[1].1));
+                for first in 0..36 {
+                    for last in first..=36 {
+                        let expected = original.iter().any(|&(a, b)| a <= first && last <= b);
+                        assert_eq!(covered_ahead(&runs, first, last), expected);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {

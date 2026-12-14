@@ -4,14 +4,14 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark">
 <meta name="referrer" content="no-referrer">
-<title>VIctory 4 GB · Dathi Build v16 · Telemetría</title>
+<title>VIctory 4 GB · Dathi Monitor v19 · Telemetría</title>
 <link rel="stylesheet" href="style.css">
 <script src="parser.js" defer></script>
 <script src="dashboard.js" defer></script>
 </head><body>
 <header><div class="wrap bar">
   <h1><span class="sig">VI</span>ctory <span class="tag">4 GB</span></h1>
-  <span class="signature"><svg viewBox="0 0 32 30" aria-hidden="true"><path d="M3 27 10 3h11c17 0 11 24-6 24H9l2-6h5C25 21 27 9 20 9h-6L9 27Z" fill="currentColor"/></svg>Dathi <b>Build v16</b></span><span class="space"></span>
+  <span class="signature"><svg viewBox="0 0 32 30" aria-hidden="true"><path d="M3 27 10 3h11c17 0 11 24-6 24H9l2-6h5C25 21 27 9 20 9h-6L9 27Z" fill="currentColor"/></svg>Dathi <b>Monitor v19</b></span><span class="space"></span>
   <span id="state" role="status">Sin registro</span><time id="when">—</time>
 </div></header>
 <main class="wrap">
@@ -25,7 +25,9 @@
   <button id="shot">Captura PNG</button>
   <select id="preset" aria-label="Ejemplos medidos">
     <option value="" disabled>Registro propio</option>
-    <option value="latest" selected>Lancha v14 · 253 s</option>
+      <option value="dathi" selected>Lancha v17 · 252 s</option>
+      <option value="crossing">Recorrido v17 · 160 s</option>
+    <option value="latest">Lancha v14 · 253 s</option>
     <option value="pair">Comparación v8</option>
     <option value="route">Recorrido v9 vs. v8</option>
     <option value="boat">Bote v9 · 155 s</option>
@@ -79,5 +81,5 @@
   <p>Use <code>Watch-VIctory.ps1 -Log ruta</code> para seguir un archivo con sensores. Sin servidor ni envío de registros. Cierre el lector con Ctrl+C.</p></section>
   </aside>
 </div>
-<footer>VIctory 4 GB · Dathi Build v16 · Los guiones indican datos sin medir. Se conservan hasta 180 resúmenes por archivo. Las cifras de ejemplo proceden de ejecuciones reales del 14 dic 2026.</footer>
+<footer>VIctory 4 GB · Dathi Monitor v19 · Los guiones indican datos sin medir. Se conservan hasta 180 resúmenes por archivo. Los ejemplos son mediciones del 14 dic 2026.</footer>
 </main></body></html>

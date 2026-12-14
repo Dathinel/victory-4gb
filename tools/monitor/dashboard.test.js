@@ -51,8 +51,24 @@ test('texture pressure shows interval activity even when no fixed quota is enabl
   assert.equal(run("commandLanes({texMiB:550,texLimit:null})[0].headline"),'550 MiB');
 });
 
-test('launch preset has two measured runs and a synchronized GPU sample per interval',()=>{
+test('public profile pairs stationary runs and keeps its separate route',()=>{
   const {nodes,run}=dashboard();
+  const d=run('distribution(source.rows)');
+  assert.equal(d.total,49);assert.equal(d.count,4042);assert.equal(d.samples,4042);
+  assert.equal(d.within,86);assert.equal(d.mean.toFixed(2),'16.02');
+  assert.equal(run('distribution(ref).count'),3897);
+  assert.equal(run('source.rows.filter(r=>deviceAt(r.t,true)?.gpuTotal===4096).length'),49);
+  assert.match(nodes.get('tiles').innerHTML,/VRAM del motor/);
+  run("reset('blank','file')");
+  assert.equal(run('ref.length'),0);
+  const pick=nodes.get('preset');pick.value='crossing';pick.onchange();
+  assert.equal(run('distribution(source.rows).count'),1743);
+  assert.equal(run('ref.length'),0);
+  assert.equal(run('source.rows.length'),30);
+});
+test('the v14 comparison retains two measured runs and a synchronized GPU sample per interval',()=>{
+  const {nodes,run}=dashboard();
+  const pick=nodes.get('preset');pick.value='latest';pick.onchange();
   const d=run('distribution(source.rows)');
   assert.equal(d.total,49);assert.equal(d.count,3897);assert.equal(d.samples,3897);
   assert.equal(d.within,36);assert.equal(d.met,0);assert.equal(d.mean.toFixed(2),'15.41');

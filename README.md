@@ -1,12 +1,12 @@
-# VIctory 4 GB · Dathi Build v9 · Monitor v16
+# VIctory 4 GB · Dathi Build v17 · Monitor v19
 
 **14 December 2026** · RTX 3050 Laptop · Windows x64 · Direct3D 12 · Rust · [Source releases](https://github.com/Dathinel/victory-4gb/releases) · [Credits](#credits-and-license)
 
 VIctory runs an Xbox Series title on Windows using files you supply. This fork measures what fits on a 4 GB laptop GPU and publishes the code, settings and frame times behind each result. You need your own game files. This independent project has no affiliation with the developer or publisher.
 
-**The target is 20 sustained FPS at the same graphics settings.** The best fixed-setting December run on the test route averaged **12.11 FPS**. A separate 72-second stretch with the boat stationary reached **15.84 FPS**. The new [monitor example](tools/monitor/README.md) covers 253 seconds of the stationary view on a development build. It averaged **15.41 FPS**. Only **36 of 3,897 frames** met the 50 ms target.
+**The target is 20 sustained FPS at the same graphics settings.** The new `dathi` profile averaged **10.92 FPS on the route** and **16.02 FPS with the boat stationary** on a 4 GB RTX 3050 Laptop. Only **86 of 4,042 stationary frames** finished in 50 ms or less. The profile still falls short of the target.
 
-**En español** · La meta es sostener 20 FPS sin reducir la calidad. Todavía hay tirones y fallos de iluminación en los rostros. [El panel local](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb/tools/monitor) permite seguir una partida y comparar sus tiempos con los de otra. El panel v16 incluye los tiempos y lecturas de la RTX 3050 de 4 GB para 49 intervalos con la lancha quieta.
+**En español** · La opción `dathi` conserva la calidad media. La última medición dio **10,92 FPS en movimiento** y **16,02 FPS con la lancha quieta**. Todavía hay pausas y algunos materiales aparecen tarde. [El panel local](tools/monitor/README.md) permite revisar ambas escenas, comparar registros y guardar las mediciones del momento.
 
 ## Pick the right branch
 
@@ -14,7 +14,7 @@ You are reading **`codex/fps20-4gb`**. This branch includes the live monitor and
 
 | Branch | Purpose |
 | --- | --- |
-| [`codex/fps20-4gb`](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb) | Window title, local telemetry, corrected pipeline diagnostics and opt-in timing experiments. The name refers to the performance target. |
+| [`codex/fps20-4gb`](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb) | Dathi launcher profile, water and decal fixes, window title, performance monitor and timing experiments. The name refers to the performance target. |
 | [`codex/watch-ranges-4gb`](https://github.com/Dathinel/victory-4gb/tree/codex/watch-ranges-4gb) | Measured 4 GB build used in the December comparison below. |
 | [`coolfox-4gb`](https://github.com/Dathinel/victory-4gb/tree/coolfox-4gb) | Launcher and renderer baseline. Includes the 4 December memory changes. |
 | [`main`](https://github.com/Dathinel/victory-4gb/tree/main) | Separate fxceless-based line. For its build commands see [the main branch section](#running-main). |
@@ -23,37 +23,37 @@ The [30 November release](https://github.com/Dathinel/victory-4gb/releases/tag/4
 
 ## Build and run the 4 GB version
 
-Use Windows 11 x64, a CPU with AVX2, Visual Studio C++ build tools, a Windows SDK and Rust via rustup. The repository pins Rust 1.98.1. The GPU needs Direct3D 12, Shader Model 6.6 and mesh shaders.
+Use Windows 11 x64, a CPU with AVX2, Visual Studio C++ build tools, a Windows SDK and Rust via rustup. The repository pins Rust 1.98.1. Local verification here used the installed Rust 1.100.0 toolchain and the locked dependencies. The optional x86-64-v3 setting below matches the test CPU. Omit the RUSTFLAGS line for a generic build. The GPU needs Direct3D 12, Shader Model 6.6 and mesh shaders.
 
 ```powershell
 git clone --branch codex/fps20-4gb https://github.com/Dathinel/victory-4gb.git
 cd victory-4gb
+$env:RUSTFLAGS = '-C target-cpu=x86-64-v3'  # used on the Ryzen test machine
 cargo build --release --locked -p victory
 ```
 
-Run `Launch-4GB.cmd` for the graphical launcher, or set your own executable path below. The first command with `-Show` previews the settings. The next starts the game.
+Choose **dathi** in `Launch-4GB.cmd` or pass the preset to PowerShell below. Replace the example path with your own. The first command previews the options. The second starts the game. The existing medium preset remains the default.
 
 ```powershell
 $Game = 'D:\Games\MyDump\game_scarlett_master.exe'
-$VictoryOptions = 'VICTORY_OUTPUT=1280x720;VICTORY_CARD_BUFFERS_MIN_MB=1;VICTORY_CARD_BUFFERS_MB=640;VICTORY_TEXTURE_BUDGET_MB=600;VICTORY_CARD_STEPS=1'
-.\scripts\play-4gb.ps1 -Exe $Game -Quality medium -More $VictoryOptions -Show
-.\scripts\play-4gb.ps1 -Exe $Game -Quality medium -More $VictoryOptions
+.\scripts\play-4gb.ps1 -Exe $Game -Quality dathi -Show
+.\scripts\play-4gb.ps1 -Exe $Game -Quality dathi
 ```
 
-At 1280 × 720 output, medium renders internally at 640 × 360. It uses 0.5 internal render scale, 0.25 texture scale per dimension and water transmission lighting. The extra switches above set 1280 × 720 output, 1–640 MiB card buffers, a 600 MiB texture budget and GPU fills. These are the tested values. The low preset reduces draw distance and other effects. It was excluded from this comparison.
+Dathi uses 1280 × 720 output, 640 × 360 internal rendering, texture scale 0.25 per dimension and medium draw distance. It keeps water transmission lighting, starts card buffers at 1 MiB, limits them to 640 MiB in total and sets the fixed texture admission budget to 600 MiB. Updating live textures can temporarily push usage above that budget. The separate low preset reduces draw distance and effects.
 
 First runs may be slow while shaders and pipelines compile. The launcher normally removes the early pipeline list before launch to avoid sky and lighting artifacts. `-KeepEarly` preserves that list. To reproduce the measurements, keep the shader cache warm, use a separate save copy, and avoid concurrent GPU workloads.
 
 ## Live measurements
 
-The new title bar reads **VIctory 4 GB**. It shows FPS, frame time, submission preparation, GPU wait, readback and draws once per second. The [companion dashboard](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb/tools/monitor) is a separate local page so it does not draw over the game. It can compare two logs, highlight slow intervals, pin a reference, and export a PNG summary or CSV. Monitor v16 opens on two measured boat runs. Earlier v8 and v9 measurements remain in the preset menu. The chart reports a P90 of interval averages. Where individual frame durations are available, a separate strip shows coverage at 50 ms and the P90 and maximum for the selected interval. Choose a matching scene and graphics profile. A dash means the counter was unavailable.
+The title bar shows **VIctory 4 GB** and **Dathi Build v17**. It shows FPS, frame time, submission preparation, GPU wait, readback and draws once per second. The [companion dashboard](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb/tools/monitor) is a separate local page so it does not draw over the game. It can compare two logs, highlight slow intervals, pin a reference, and export a PNG summary or CSV. Monitor v19 compares Dathi v17 with v14 and keeps a separate v17 route view. Earlier v8, v9 and v13 measurements remain in the preset menu. The chart reports a P90 of interval averages. Where individual frame durations are available, a separate strip shows coverage at 50 ms and the P90 and maximum for the selected interval. Choose a matching scene and graphics profile. A dash means the counter was unavailable.
 
-For the diagnostic build, use two PowerShell 7 windows in the monitoring checkout. Set `$Game` and `$VictoryOptions` as above. Start a new log in the first window, then start the reader in the second after the log exists.
+For ordinary play, the Dathi release build reports one-second pulses and summary timings including local memory and frame pacing. Use two PowerShell 7 windows to see the separate monitor. The optional diagnostics build below adds counters for developers. Set `$Game` as above in the first window and start the reader in the second once the log exists.
 
 ```powershell
 cargo build --release --locked -p victory --features diagnostics
 $env:VICTORY_LOG = 'info'
-.\scripts\play-4gb.ps1 -Exe $Game -Quality medium -More $VictoryOptions 2> .\victory-session.log
+.\scripts\play-4gb.ps1 -Exe $Game -Quality dathi 2> .\victory-session.log
 ```
 
 ```powershell
@@ -63,6 +63,21 @@ $env:VICTORY_LOG = 'info'
 Use a fresh log filename for each run. If your shell wraps stderr lines, redirect the PowerShell process from a parent shell or capture native stderr directly. The dashboard reads the game log and optionally samples GPU 0 with `nvidia-smi` every two seconds. Use `-NoGpu` to skip hardware sampling. Press Ctrl+C to stop the reader. The dashboard does not change clocks or launch a server. Diagnostic builds add overhead. Rebuild without `--features diagnostics` for normal play.
 
 ## Results on 14 December
+
+### Dathi Build v17 · release on the RTX 3050 Laptop
+
+Measured [07b3fb6](https://github.com/Dathinel/victory-4gb/commit/07b3fb6f045c0974d809839366454b9e8db6b922) on 14 December 2026. Series S, medium graphics, the Dathi preset above, a copied save and a previously used cache. The regular release executable ran without frame capture or GPU command profiling. The local reader sampled hardware in parallel. The first interval starts after the underwater lighting program has bound and the initial pipeline queue reports zero pending. Startup time is outside both windows.
+
+| Window | Frames | Seconds | FPS | Interval range | Intervals above 14 FPS | Frames ≤50 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Route, first 30 intervals | 1,743 | 159.62 | 10.92 | 5.95–16.13 | 4/30 | 109/1,743 |
+| Stationary boat, next 49 | 4,042 | 252.24 | 16.02 | 14.84–16.77 | 49/49 | 86/4,042 |
+
+The boat took 62.4 ms per frame on average. Preparation averaged 49.4 ms, readback 12.3 ms and queue occupancy 95.6%. Several tasks overlap. The averages include pauses. The examples in [Monitor v19](tools/monitor/README.md) let you inspect the actual intervals. The comparison to the earlier v14 run changes multiple factors, so it cannot establish the effect of one switch.
+
+With captures and diagnostics enabled, the same preset produced 1,908 frames in 157.51 s (12.11 FPS) on the route and 774 in 51.78 s (14.95 FPS) over the next ten intervals. In this run the three water programs showed much less visible tiling after loading than in the earlier capture series. The opening water can still look pale, clothing can resolve late and some character shading is intermittent. The captured run and the longer release run used different cache states.
+
+**Checks** · 441 GPU package tests passed and 39 were ignored. The selected profile suite passed 64 checks on WARP and 64 on the RTX. The selected shader suite passed nine checks in each configuration. The launcher options, regular release executable, diagnostic build, monitor reader and saved views were checked separately. Experimental indirect command packing remains outside this release.
 
 ### Monitor v16 · 4 GB memory and frame pacing
 
@@ -114,6 +129,7 @@ A separate command timing pass on `aa03d6a` with `VICTORY_GPU_TIMING=batch` and 
 
 ## Changes and limitations
 
+- **14 Dec** · Added the Dathi profile with async submission, shared ambient gathering, packed illumination copies, bounded texture cleanup, guarded water initialization and a matching decal relocation scan. Monitor v19 shows measured memory overruns, optional command grouping counters and a separate route example.
 - **14 Dec** · Updated the local dashboard with frame pacing, indirect and compute counts, texture pressure, GPU queue timing and synchronized NVIDIA readings. The PNG report includes the selected scene and a 50 ms coverage strip.
 - **14 Dec** · Added a local performance monitor and separated intentionally excluded pipelines from those still being compiled. The title and monitor changes live in `codex/fps20-4gb`.
 - **14 Dec** · [aa03d6a](https://github.com/Dathinel/victory-4gb/commit/aa03d6a6988adaa62828782ed6ba80501ea79fe4) reuses page coverage, tracks pending texture readbacks and adds `VICTORY_TABLED_BITS=1` to bypass the queue lock on known-empty slots. It remains off by default.
@@ -121,7 +137,7 @@ A separate command timing pass on `aa03d6a` with `VICTORY_GPU_TIMING=batch` and 
 - **4 Dec** · [Launcher tuning](https://github.com/Dathinel/victory-4gb/pull/66) enabled the page guard work and reserved 1 GiB for render targets.
 - **November** · [Water lighting](https://github.com/Dathinel/victory-4gb/pull/39) and [ray tracing work selection](https://github.com/Dathinel/victory-4gb/pull/37) established the visual baseline.
 
-Faces can still render black, some materials arrive late, and interior lighting is incomplete. The 4 GB profile omits rays that cannot be resolved on this path. One Wave64 compute shader used for decal relocation still fails to translate in the measured public builds. Loading and scene changes can cause long stalls. Some distant shoreline reflections have rectangular edges. Character clothing and tattoos can also show the wrong material during a scene change.
+Faces can still render black, some materials arrive late, and interior lighting is incomplete. The 4 GB profile omits rays that cannot be resolved on this path. Dathi v17 translates the previously failing decal relocation program on the tested Wave32 path. This does not establish complete compatibility with every title shader. Loading and scene changes can cause long stalls. Some distant shoreline reflections have rectangular edges. Character clothing and tattoos can also show the wrong material during a scene change.
 
 ## Running main
 
@@ -147,6 +163,8 @@ Report your commit, GPU and VRAM, driver, output size, scaling, cache state, sce
 [Dathinel](https://github.com/Dathinel) integrated and tested the 4 GB profiles with [Claude Code](https://claude.com/claude-code) and [Codex](https://openai.com/codex/). On `codex/watch-ranges-4gb`, [`c4a0f0b`](https://github.com/Dathinel/victory-4gb/commit/c4a0f0b1e337c5395af7cb91610e996f4651779e) merges readback ranges. [`aa03d6a`](https://github.com/Dathinel/victory-4gb/commit/aa03d6a6988adaa62828782ed6ba80501ea79fe4) adapts page lookup ideas from Larp's [eyyun](https://github.com/larpcity/larp/commit/56e8ad001364c9a73f36d90db61b56c558f78ed6) and [talfour](https://github.com/larpcity/larp/commit/7d96eac33d2390e20879d9e961f6e989e25ab0ab) and the optional texture queue check from [ImTaneax](https://github.com/ImTaneax/VIctory-RTX3050-4gb/commit/de30f88687931d1d4b3c9e72d96b26e5312b513e).
 
 The v9 relay option draws on Claude Code’s local m-relay experiment. Codex implemented and tested the instrumentation, opt-in scheduling changes and dashboard for Dathinel.
+
+The v17 decal relocation uses Larp’s [two-pass scan](https://github.com/larpcity/larp/blob/4ec3d53cbb2ec47d6d3f2355ddca75974d89bc05/crates/larp-shader/src/emit/by_hash/defrag_scan.rs). The water changes draw on [gamingwithhomie’s Darner port](https://github.com/larpcity/larp/commit/9a42871533c9a9e5968b8291e183c830f7e07cd5), [vanya890’s idle-lane checks](https://github.com/larpcity/larp/commit/5abfcb0cc0d32b9e10d3b7e0a999194d9fdddccd) and [crbns / victory-tapin](https://github.com/crbns/victory-tapin/commit/56871bcddfb6d8daba96de297109066f18c75312). Claude Code’s earlier local buffer tests guided the 1 MiB threshold. Dathinel and Codex integrated the 4 GB profile, validation and telemetry.
 
 The code uses [GPL-3.0-or-later](LICENSE). The [asset policy](https://github.com/Dathinel/victory-4gb/blob/aa03d6a6988adaa62828782ed6ba80501ea79fe4/docs/asset-policy.md) excludes `crates/victory-formats/src/bcpack-tables.bin` from that license. Upstream consulted [ivall's XCL](https://github.com/ivall/xcl) (GPL-2.0-only) for behavior only. No XCL code is included.
 

@@ -3974,6 +3974,110 @@ mod tests {
         }
     }
 
+
+    /// The packed sky and light formats. Transfer two distinct
+    /// patterns per list, repeat the reads, then reuse the intermediate
+    /// buffer after another ExecuteCommandLists. Every texel must match.
+    #[cfg(windows)]
+    #[test]
+    fn alias_copy_roundtrips_rgb9e5_bits_across_writes_and_submissions() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R9G9B9E5_SHAREDEXP};
+        let Some(host) = crate::host::host() else { return };
+        let make = |format: u32, flags: u32| {
+            let mut image = std::ptr::null();
+            let desc = ResourceDesc { flags, ..texture(4, 4, format, 1) };
+            let null = std::ptr::null();
+            assert_eq!(
+                create_committed(null, &PROPERTIES, 0, &desc, 0x400, null.cast(), &RESOURCE_IIDS[0], &mut image),
+                S_OK
+            );
+            image
+        };
+        let source = make(DXGI_FORMAT_R32_UINT.0 as u32, 4);
+        let view = make(DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32, 0);
+        let written = host_copy(source).unwrap();
+        let sampled = host_copy(view).unwrap();
+        let (upload, data) = host.upload_buffer(4096).unwrap();
+        let back = host.read_back_buffer(8192).unwrap();
+        let pattern = |i: usize| (i as u8).wrapping_mul(31) ^ (i >> 8) as u8;
+        for i in 0..4096 {
+            // SAFETY: upload_buffer mapped 4096 bytes of writable storage.
+            unsafe { data.add(i).write(pattern(i)) };
+        }
+        let image = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed reference; the host copies outlive both submissions.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        let rows = |buffer: &ID3D12Resource, offset, format| D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: both buffers outlive both submissions.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: offset,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: format, Width: 4, Height: 4, Depth: 1, RowPitch: 256,
+                    },
+                },
+            },
+        };
+        for pass in 0..2 {
+            let list = host.new_list().unwrap();
+            for step in 0..2 {
+                let offset = (pass * 2 + step) * 1024u64;
+                list.settle(&written, 0x400);
+                let src = rows(&upload, offset, DXGI_FORMAT_R32_UINT);
+                // SAFETY: matching 4x4 footprints and states, within the buffers.
+                unsafe { list.list.CopyTextureRegion(&image(&written.texture), 0, 0, 0, &src, None) };
+                assert!(crate::texture::alias(&list, view, source));
+                list.settle(&sampled, 0x80);
+                list.settle(&written, 0x40);
+                assert!(crate::texture::alias(&list, view, source));
+                list.settle(&sampled, 0x800);
+                let dst = rows(&back, offset, DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+                // SAFETY: as above, reading the destination's own format.
+                unsafe { list.list.CopyTextureRegion(&dst, 0, 0, 0, &image(&sampled.texture), None) };
+
+                // Independent write to the view while the source remains
+                // COPY_SOURCE. The next alias must restore the original bits.
+                // See Dathinel/victory-4gb c90edc00.
+                list.settle(&written, 0x800);
+                list.settle(&sampled, 0x400);
+                let other = rows(&upload, offset ^ 1024, DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+                // SAFETY: the other uploaded pattern is also a 4x4 footprint.
+                unsafe { list.list.CopyTextureRegion(&image(&sampled.texture), 0, 0, 0, &other, None) };
+                list.settle(&sampled, 0x80);
+                assert!(crate::texture::alias(&list, view, source));
+                list.settle(&sampled, 0x800);
+                let after = rows(&back, offset + 4096, DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
+                // SAFETY: the matching footprint fits the second 4096 bytes.
+                unsafe { list.list.CopyTextureRegion(&after, 0, 0, 0, &image(&sampled.texture), None) };
+            }
+            list.close();
+            host.execute(&[&list]);
+        }
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: execute waited for both submissions. The slice refers
+        // to the mapped readback buffer through its last comparison.
+        let read = unsafe {
+            back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 8192 }), Some(&mut mapped)).unwrap();
+            std::slice::from_raw_parts(mapped.cast::<u8>(), 8192)
+        };
+        for row in 0..32 {
+            let at = row * 256;
+            for byte in 0..16 {
+                assert_eq!(read[at + byte], pattern((at + byte) % 4096), "row {row}, byte {byte}");
+            }
+        }
+        // SAFETY: the mapped slice is no longer in use.
+        unsafe { back.Unmap(0, None) };
+        slot::<Release>(view, 0x10)(view);
+        slot::<Release>(source, 0x10)(source);
+    }
+
     /// A 4x4 texture filled from a title buffer through our list and queue,
     /// then read back from the host GPU.
     #[cfg(windows)]

@@ -166,6 +166,8 @@ static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
+    #[cfg(feature = "diagnostics")]
+    bytes: u64,
     parts: Vec<(
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
@@ -180,19 +182,31 @@ unsafe impl Send for Through {}
 // SAFETY: as above.
 unsafe impl Sync for Through {}
 
+/// A title address can acquire a new host resource. Serial numbers are
+/// unique for a host copy's lifetime. On a change, compare BOTH complete
+/// descriptions (Larp #1998), including array shape and mip count.
+struct AliasEntry {
+    copies: [u64; 2],
+    descs: [D3D12_RESOURCE_DESC; 2],
+    through: Arc<Through>,
+}
+
 /// The copy buffers of [`alias`], by the placed view's texture.
-static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
+static THROUGH: Mutex<Option<HashMap<usize, AliasEntry>>> = Mutex::new(None);
+
+pub(crate) fn alias_epoch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_EPOCH").is_none_or(|v| v != "0"))
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
-/// layer are copied as they are, through a buffer (the host copies between
-/// two formats of one texel width in no other way). Recorded the first time
-/// the list reads the view
-/// and again whenever the list used `source` in another way since (wrote
-/// it, or read it itself). Leaves `placed` in the copy destination state,
-/// as [`upload`] does. False if the copy cannot be made: the caller fills
-/// the texture from title memory, as before.
+/// layer are copied as they are, through a buffer. Recorded the first time
+/// the list reads the view. Unless VICTORY_ALIAS_EPOCH=0, track writes at
+/// either end across intervening SRV and copy-source reads, on this
+/// recording only. The caller binds the view as an SRV afterwards.
+/// False if the copy cannot be made: the caller fills from title memory.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const TARGET_OR_UNORDERED: u32 = 0x4 | 0x8;
     const COPY_DEST: u32 = 0x400;
@@ -204,21 +218,46 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if crate::resource::dropped(placed) != crate::resource::dropped(source) {
         return false;
     }
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some(view), Some(written_copy)) = (
+        crate::resource::host_copy(placed),
+        crate::resource::host_copy(source),
     ) else {
         return false;
     };
+    let verify = alias_epoch();
+    let epoch = if verify {
+        let (epoch, current, _after_read) = list.alias_version(&written_copy, &view);
+        if current {
+            #[cfg(feature = "diagnostics")]
+            {
+                use crate::copystat::{C, add};
+                add(C::AliasReused, 1);
+                if _after_read {
+                    add(C::AliasAfterRead, 1);
+                }
+            }
+            return true;
+        }
+        epoch
+    } else {
+        0
+    };
+    let (from, to) = (&written_copy.texture, &view.texture);
+    let copies = [written_copy.serial, view.serial];
+    // SAFETY: the two Arcs keep the descriptions' resources alive.
+    let descs = std::cell::LazyCell::new(|| unsafe { [from.GetDesc(), to.GetDesc()] });
     let Some(host) = host() else { return false };
     let through = {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
-            Some(through) => through.clone(),
-            None => {
-                // SAFETY: live textures.
-                let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+        match map.get_mut(&(placed as usize)) {
+            Some(entry) if entry.copies == copies => entry.through.clone(),
+            Some(entry) if entry.descs == *descs => {
+                entry.copies = copies;
+                entry.through.clone()
+            }
+            _ => {
+                let [of_from, of_to] = *descs;
                 // Levels times layers (a volume's slices are one part).
                 let count = |d: &D3D12_RESOURCE_DESC| {
                     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
@@ -265,7 +304,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                         && (fa.Width, fa.Height, fa.Depth, fa.RowPitch)
                             == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                 });
-                if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                if matches!(bytes[0], 0 | u64::MAX) || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
                 let Some(buffer) = host.uav_buffer(bytes[0]) else {
@@ -290,33 +329,30 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
+                    #[cfg(feature = "diagnostics")]
+                    bytes: bytes[0],
                     parts: of_written.into_iter().zip(of_read).collect(),
                 });
-                map.insert(placed as usize, through.clone());
+                map.insert(placed as usize, AliasEntry { copies, descs: *descs, through: through.clone() });
                 through
             }
         }
     };
+    // The staging path also consults first_use. Keep the old skip
+    // condition only in the control run, never as a proof of freshness.
     let first = list.first_use(placed as usize);
-    // The source's first use in the list records nothing (its prelude
-    // brings it to the state); a use in another way since the last copy
-    // shows as a change of state.
-    let before = list.transition(source, COPY_SOURCE).map(|(texture, before)| {
-        let state = crate::host::legal_state(texture, COPY_SOURCE);
-        let barrier = crate::host::transition(
-            texture,
-            D3D12_RESOURCE_STATES(before as i32),
-            D3D12_RESOURCE_STATES(state as i32),
-        );
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[barrier]) };
-        before
-    });
+    let before = list.settle_from(&written_copy, COPY_SOURCE);
     if !first && before.is_none() {
-        return true;
+        if !verify {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::AliasReused, 1);
+            return true;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::AliasRepaired, 1);
     }
     card_writes(list, placed, to, None);
-    crate::list::ensure_state(list, placed, COPY_DEST);
+    list.settle(&view, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -340,8 +376,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     );
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
-    // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
+    #[cfg(feature = "diagnostics")]
+    {
+        use crate::copystat::{C, add};
+        add(C::AliasCopies, 1);
+        add(C::AliasBytes, through.bytes);
+    }
+    // SAFETY: an open list, live textures and matching footprints.
     unsafe {
         list.list
             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
@@ -365,7 +406,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if let Some(before) = before
         && before & TARGET_OR_UNORDERED != 0
     {
-        crate::list::ensure_state(list, source, before);
+        list.settle(&written_copy, before);
+    } else if verify {
+        list.alias_copied(&written_copy, &view, epoch);
     }
     true
 }

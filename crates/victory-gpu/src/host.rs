@@ -1347,7 +1347,117 @@ const STAMPS: u32 = 4096;
 #[cfg(feature = "diagnostics")]
 type Note = (String, Option<(u64, u64)>);
 
-type States = ByCopy<(u32, u32, std::sync::Arc<crate::resource::HostTexture>)>;
+type States = ByCopy<TextureState>;
+
+struct TextureState {
+    first: u32,
+    last: u32,
+    copy: std::sync::Arc<crate::resource::HostTexture>,
+    alias: AliasHistory,
+}
+
+impl TextureState {
+    fn new(wanted: u32, copy: std::sync::Arc<crate::resource::HostTexture>) -> Self {
+        Self { first: wanted, last: wanted, copy, alias: AliasHistory::default() }
+    }
+
+    fn move_to(&mut self, wanted: u32) -> Option<u32> {
+        self.alias.use_as(wanted);
+        let before = std::mem::replace(&mut self.last, wanted);
+        (before != wanted).then_some(before)
+    }
+}
+
+/// Per recording. A view remembers the immutable host serial and the
+/// generation it actually copied. Different views may share one source.
+/// Based on larpcity/larp 98b6413d, adapted to legacy resource states.
+#[derive(Default)]
+struct AliasHistory {
+    source: u64,
+    captured: u32,
+    writes: u32,
+}
+
+fn alias_read_only(state: u32) -> bool {
+    const READS: u32 = 0x40 | 0x80 | 0x800;
+    state != 0 && state & !READS == 0
+}
+
+impl AliasHistory {
+    fn use_as(&mut self, state: u32) {
+        // A repeated UAV or COPY_DEST use needs no barrier but can write.
+        // COMMON, unknown layouts and unclassified reads fail closed.
+        if !alias_read_only(state) {
+            self.writes = self.writes.saturating_add(1);
+            self.source = 0;
+        }
+    }
+
+    fn current(&self, source: u64, epoch: u32) -> bool {
+        source != 0 && epoch != u32::MAX && self.source == source && self.captured == epoch
+    }
+
+    fn copied(&mut self, source: u64, epoch: u32) {
+        self.source = source;
+        self.captured = epoch;
+    }
+}
+
+#[cfg(test)]
+mod alias_history_tests {
+    use super::{AliasHistory, alias_read_only};
+
+    #[test]
+    fn two_views_remain_current_across_reads_but_only_one_is_refreshed_after_a_write() {
+        let mut src = AliasHistory::default();
+        let (mut a, mut b) = (AliasHistory::default(), AliasHistory::default());
+        let serial = 101;
+        assert!(!a.current(serial, src.writes));
+        a.copied(serial, src.writes);
+        b.copied(serial, src.writes);
+        for read in [0x40, 0x80, 0xc0, 0x800, 0x8c0] {
+            src.use_as(read);
+            assert!(a.current(serial, src.writes) && b.current(serial, src.writes));
+        }
+        src.use_as(0x8);
+        src.use_as(0x40);
+        src.use_as(0x800);
+        assert!(!a.current(serial, src.writes) && !b.current(serial, src.writes));
+        a.copied(serial, src.writes);
+        assert!(a.current(serial, src.writes));
+        assert!(!b.current(serial, src.writes));
+        assert!(!a.current(serial + 1, src.writes));
+    }
+
+    #[test]
+    fn replacing_the_destination_or_leaving_a_known_read_state_invalidates_a_copy() {
+        for state in [0, 0x4, 0x8, 0x10, 0x100, 0x400, 0x8400, 0x48] {
+            assert!(!alias_read_only(state));
+            let mut dst = AliasHistory::default();
+            dst.copied(1, 0);
+            dst.use_as(state);
+            dst.use_as(0x80);
+            assert!(!dst.current(1, 0));
+        }
+    }
+
+    #[test]
+    fn equal_state_writes_advance_the_epoch_and_saturation_never_hits() {
+        let mut src = AliasHistory::default();
+        let mut dst = AliasHistory::default();
+        src.use_as(0x400);
+        let saved = src.writes;
+        src.use_as(0x400);
+        dst.copied(1, saved);
+        assert!(!dst.current(1, src.writes));
+        src.writes = u32::MAX - 1;
+        src.use_as(0x8);
+        dst.copied(1, src.writes);
+        src.use_as(0x8);
+        assert_eq!(src.writes, u32::MAX);
+        assert!(!dst.current(1, src.writes));
+    }
+}
 
 /// What a list does with a depth texture that has a colour twin
 /// ([`crate::resource::Twin`]). Lists are recorded on many threads and run
@@ -6707,21 +6817,78 @@ impl HostList {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
         // hold the copy from here on.
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
+        self.transition_copy(&copy, wanted, false).map(|(before, _)| (texture, before))
+    }
+
+    /// Record exactly the copy the caller will bind, including when a
+    /// title resource has since acquired a replacement with more mips.
+    fn transition_copy(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+        mark_same: bool,
+    ) -> Option<(u32, u32)> {
         let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
+                v.insert(TextureState::new(wanted, copy.clone()));
                 self.changed_something();
                 None
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                if before != wanted {
+                let before = o.get_mut().move_to(wanted);
+                if before.is_some() || mark_same {
                     self.changed_something();
                 }
-                (before != wanted).then_some((texture, before))
+                before.map(|previous| (previous, wanted))
             }
+        }
+    }
+
+    pub(crate) fn forget_aliases(&self) {
+        if !crate::texture::alias_epoch() {
+            return;
+        }
+        for state in self.states.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
+            state.alias.use_as(0);
+        }
+    }
+
+    /// Return the generation to record on a miss. A hit also reports
+    /// whether a source SRV read would have made the old path recopy.
+    pub(crate) fn alias_version(
+        &self,
+        from: &crate::resource::HostTexture,
+        to: &crate::resource::HostTexture,
+    ) -> (u32, bool, bool) {
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let src = std::ptr::from_ref(from) as usize;
+        let dst = std::ptr::from_ref(to) as usize;
+        let Some(a) = states.get(&src) else { return (0, false, false) };
+        let epoch = a.alias.writes;
+        let hit = src != dst && alias_read_only(a.last) && states.get(&dst).is_some_and(|b| {
+            alias_read_only(b.last) && b.alias.current(from.serial, epoch)
+        });
+        (epoch, hit, hit && a.last != 0x800)
+    }
+
+    /// Publish only after all layers and mips are recorded and only for
+    /// the exact source generation inspected before recording the copy.
+    pub(crate) fn alias_copied(
+        &self,
+        from: &crate::resource::HostTexture,
+        to: &crate::resource::HostTexture,
+        epoch: u32,
+    ) {
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let src = std::ptr::from_ref(from) as usize;
+        let dst = std::ptr::from_ref(to) as usize;
+        if src != dst
+            && let [Some(a), Some(b)] = states.get_disjoint_mut([&src, &dst])
+            && a.last == 0x800 && b.last == 0x400 && a.alias.writes == epoch
+        {
+            b.alias.copied(from.serial, epoch);
         }
     }
 
@@ -6730,29 +6897,30 @@ impl HostList {
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
     pub(crate) fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
-        let wanted = legal_for(copy.flags(), wanted);
-        self.changed_something();
-        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        let before = match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy.clone()));
-                None
-            }
-            std::collections::hash_map::Entry::Occupied(mut o) => {
-                let before = std::mem::replace(&mut o.get_mut().1, wanted);
-                (before != wanted).then_some(before)
-            }
-        };
-        drop(states);
-        if let Some(before) = before {
-            let barrier = transition(
-                &copy.texture,
-                D3D12_RESOURCE_STATES(before as i32),
-                D3D12_RESOURCE_STATES(wanted as i32),
-            );
-            // SAFETY: an open list and a live texture.
-            unsafe { self.list.ResourceBarrier(&[barrier]) };
-        }
+        let _ = self.settle_copy(copy, wanted, true);
+    }
+
+    /// Return the state to restore after a temporary copy-source binding,
+    /// if this list previously used the texture in another state.
+    pub(crate) fn settle_from(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> Option<u32> {
+        self.settle_copy(copy, wanted, false)
+    }
+
+    fn settle_copy(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        wanted: u32,
+        mark_same: bool,
+    ) -> Option<u32> {
+        let (before, wanted) = self.transition_copy(copy, wanted, mark_same)?;
+        let barrier = transition(
+            &copy.texture,
+            D3D12_RESOURCE_STATES(before as i32),
+            D3D12_RESOURCE_STATES(wanted as i32),
+        );
+        // SAFETY: an open list and a live texture retained in states.
+        unsafe { self.list.ResourceBarrier(&[barrier]) };
+        Some(before)
     }
 
     /// A use of title texture `resource` about to be recorded, if it is a
@@ -7012,7 +7180,7 @@ impl HostList {
                 }
             }
         }
-        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+        barriers.extend(states.iter().filter_map(|(key, TextureState { first, last, copy, .. })| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)

@@ -88,6 +88,12 @@ pub(crate) enum C {
     /// Texture uploads recorded, and left out as unchanged.
     TexUploads,
     TexSkipped,
+    /// Alias payload (one leg), real copies and cache decisions per frame.
+    AliasBytes,
+    AliasCopies,
+    AliasReused,
+    AliasAfterRead,
+    AliasRepaired,
     /// Held submissions a present ran although their waits were not met.
     Forced,
     /// Ranges named through unordered access views by shaders that cannot
@@ -1187,6 +1193,16 @@ pub(crate) fn log(frames: f64) {
         mb(c[C::TexChanged as usize]),
         c[C::TexHot as usize],
     );
+    if c[C::AliasCopies as usize] + c[C::AliasReused as usize] > 0.0 {
+        tracing::info!(
+            "texture aliases per frame: {:.2} copies, {:.2} MiB payload, {:.2} reused, {:.2} skips after a source read, {:.2} extra refreshes",
+            c[C::AliasCopies as usize],
+            c[C::AliasBytes as usize] / 1_048_576.0,
+            c[C::AliasReused as usize],
+            c[C::AliasAfterRead as usize],
+            c[C::AliasRepaired as usize],
+        );
+    }
     tracing::info!(
         "recording per frame ({frames:.0} frames): {:.0} list calls {:.1} ms (all recording \
          threads); {:.1} ms waiting for pipelines; dynamic slots: {:.0} tables asked, {:.0} \

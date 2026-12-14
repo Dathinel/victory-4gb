@@ -4496,7 +4496,7 @@ impl State {
                         };
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at(index, &buffer, gpu, size);
+                        host.constant_scratch_at(index, buffer, gpu, size);
                     }
                     Some(view) => {
                         host.make_at(index, &view);

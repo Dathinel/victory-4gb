@@ -1492,6 +1492,12 @@ fn raw_twins() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEWS").is_none_or(|v| v != "0"))
 }
 
+/// Skip futile CBV cache misses and transfer the list's extra upload
+/// reference to the slot instead of acquiring another one.
+fn fast_cbv() -> bool {
+    crate::opt_in!("VICTORY_FAST_CBV")
+}
+
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -2911,6 +2917,11 @@ impl HostHeap {
                 views.recording = recording;
                 views.made.clear();
             }
+            // Never cached below. Keep the recording reset above (it drops
+            // resources) and let the ordinary path reread the slot as usual.
+            if super::inline_cbv(words) && fast_cbv() {
+                return None;
+            }
             let twins = self.twins.get(index as usize).is_some();
             let (start, step) = (views.start, views.step);
             let entries = views.made.len();
@@ -2925,11 +2936,11 @@ impl HostHeap {
                     if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
                         return None;
                     }
-                    let twin = twinned(&view);
+                    let twin = ListTwin::plan(twinned(&view), self.raw, self.twins.len(), list_skip_raw());
                     let kept = make_twinned(
                         &view,
                         ListViews::slot_at(start, step, at),
-                        Some(ListViews::slot_at(start, step, at + 1)),
+                        (twin != ListTwin::Omitted).then(|| ListViews::slot_at(start, step, at + 1)),
                     )?;
                     let stride_word = view_stride_word(&view);
                     let listed = Listed {
@@ -2941,8 +2952,11 @@ impl HostHeap {
                     entry.insert(ListView { view, at, twin, stride_word, kept, listed })
                 }
             };
+            // A different heap could need a twin we did not make. Fall through
+            // to the ordinary maker before publishing even the primary slot.
+            let copy_twin = made.twin.copy_to(twins)?;
             self.copy_from(index, ListViews::slot_at(start, step, made.at));
-            if made.twin && twins {
+            if copy_twin {
                 self.copy_from(self.raw + index, ListViews::slot_at(start, step, made.at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
@@ -3179,6 +3193,21 @@ impl HostHeap {
     /// lost the device to a page fault in the memory of three freed ones.
     /// `VICTORY_SLOT_HOLDS=0`: only the list holds it, as before.
     pub(crate) fn constant_at(&self, index: u32, buffer: &ID3D12Resource, gpu: u64, size: u32) {
+        self.constant_from(index, std::borrow::Cow::Borrowed(buffer), gpu, size);
+    }
+
+    /// The list owns its chunk and scratch_held returns a separate reference.
+    /// Publish before handing this reference to the slot, as in constant_at.
+    pub(crate) fn constant_scratch_at(&self, index: u32, buffer: ID3D12Resource, gpu: u64, size: u32) {
+        if fast_cbv() {
+            self.constant_from(index, std::borrow::Cow::Owned(buffer), gpu, size);
+        } else {
+            self.constant_at(index, &buffer, gpu, size);
+        }
+    }
+
+    fn constant_from(&self, index: u32, resource: std::borrow::Cow<'_, ID3D12Resource>, gpu: u64, size: u32) {
+        let buffer: &ID3D12Resource = resource.as_ref();
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
@@ -3217,7 +3246,8 @@ impl HostHeap {
         self.write_stride(index, 0);
         // After the descriptor: what it showed is let go when nothing shows
         // it any more.
-        self.keep(index, holds.then(|| buffer.clone()));
+        let kept = if holds { Some(resource.into_owned()) } else { None };
+        self.keep(index, kept);
     }
 
     /// Renderer port 5 (`crate::port_cbv`): makes slot `index` (a dynamic
@@ -5363,6 +5393,16 @@ mod tests {
         // SAFETY: a live upload buffer.
         heap.constant_at(1, &buffer, unsafe { buffer.GetGPUVirtualAddress() }, 969_472);
         assert!(alive(), "a view of the list's own memory");
+        // Borrowed and transferred references must keep exactly the same
+        // resource, including with slot holds disabled or a slot rewritten.
+        let held = |index| heap.kept_in(index).as_ref().map(windows::core::Interface::as_raw);
+        // SAFETY: a live upload buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        heap.constant_scratch_at(2, buffer.clone(), gpu, 969_472);
+        assert_eq!(held(2), held(1));
+        heap.constant_scratch_at(2, buffer.clone(), gpu, 256);
+        assert_eq!(held(2), held(1));
+        assert!(alive(), "a transferred scratch buffer");
         assert_eq!(constant_bytes(480), 512);
         assert_eq!(constant_bytes(64 << 10), 64 << 10);
         assert_eq!(constant_bytes(u32::MAX), 64 << 10);
@@ -6133,6 +6173,30 @@ mod tests {
     }
 
     #[test]
+    fn listed_twins_only_skip_an_unreachable_raw_range() {
+        for (raw, slots) in [(0, 0), (0, 4), (4, 0), (4, 4)] {
+            for skip in [false, true] {
+                for buffer in [false, true] {
+                    let plan = ListTwin::plan(buffer, raw, slots, skip);
+                    // Every slot on this heap has the original copy policy,
+                    // including the first slot just outside the raw range.
+                    for i in 0..=slots {
+                        assert_eq!(plan.copy_to(i < slots), Some(buffer && i < slots));
+                    }
+                    if skip && buffer && (raw, slots) == (0, 0) {
+                        assert_eq!(plan, ListTwin::Omitted);
+                        // Same recording and record, another heap demanding a twin.
+                        assert_eq!(plan.copy_to(true), None);
+                    } else {
+                        assert_ne!(plan, ListTwin::Omitted);
+                        assert_eq!(plan.copy_to(true), Some(buffer));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_slots_populate_and_clear_stride_table() {
         use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -6195,6 +6259,15 @@ mod tests {
         assert_eq!(read_stride(s0 + 3), 0);
         assert!(heap.make_listed(0x1234, rec, s0 + 3).is_some());
         assert_eq!(read_stride(s0 + 3), 8 | VIEW_INTEGER);
+        let first = heap.kept_in(s0).unwrap();
+        let cached = heap.kept_in(s0 + 3).unwrap();
+        assert_eq!(windows::core::Interface::as_raw(&first), windows::core::Interface::as_raw(&cached));
+        LIST_VIEWS.with(|views| {
+            let views = views.borrow();
+            let made = &views.as_ref().unwrap().made[&rec];
+            let omitted = list_skip_raw() && heap.raw == 0 && heap.twins.is_empty();
+            assert_eq!(made.twin, if omitted { ListTwin::Omitted } else { ListTwin::Made });
+        });
     }
 }
 
@@ -6211,11 +6284,44 @@ pub(crate) struct Listed {
     pub(crate) tabled: Option<(u32, bool)>,
 }
 
+/// Keep each pair of CPU slots reserved even when the host has no raw
+/// range. The second slot of an omitted pair must never be copied.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ListTwin {
+    Absent,
+    Made,
+    Omitted,
+}
+
+impl ListTwin {
+    fn plan(twinned: bool, raw: u32, slots: usize, skip: bool) -> Self {
+        if !twinned {
+            Self::Absent
+        } else if skip && raw == 0 && slots == 0 {
+            Self::Omitted
+        } else {
+            Self::Made
+        }
+    }
+
+    fn copy_to(self, has_slot: bool) -> Option<bool> {
+        match (self, has_slot) {
+            (Self::Omitted, true) => None,
+            (Self::Made, true) => Some(true),
+            _ => Some(false),
+        }
+    }
+}
+
+fn list_skip_raw() -> bool {
+    crate::opt_in!("VICTORY_LIST_SKIP_RAW")
+}
+
 struct ListView {
     view: View,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
-    twin: bool,
+    twin: ListTwin,
     stride_word: u32,
     kept: Kept,
     listed: Listed,

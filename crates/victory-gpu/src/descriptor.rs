@@ -1409,6 +1409,12 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
     }
 }
 
+/// Only a whole CBV can bypass the list's record cache without a lookup.
+/// Table generations (including constants that do not fit) still need validation.
+fn inline_cbv([tag, _, generation]: [u32; 3]) -> bool {
+    tag == VIEW_TAG && generation >> KIND_SHIFT == CONSTANT
+}
+
 /// The words of the record at `handle`, if they are a view's.
 pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     if handle == 0 {
@@ -1883,7 +1889,14 @@ mod tests {
             for size in [0u32, 1, 255, 256, 4000, (1 << 14) - 1, 1 << 14, 65536, (1 << 22) - 256] {
                 let [i, generation] = constant_words(address, size).expect("fits");
                 assert_eq!(generation >> KIND_SHIFT, CONSTANT);
+                assert!(inline_cbv([VIEW_TAG, i, generation]));
+                assert!(!inline_cbv([!VIEW_TAG, i, generation]));
                 assert_eq!(view_at(i, generation), Some(View::Constant(address, size)), "{address:#x} {size}");
+            }
+        }
+        for kind in [0, PLACED, 3] {
+            for bits in [0, 1, GENERATIONS] {
+                assert!(!inline_cbv([VIEW_TAG, u32::MAX, (kind << KIND_SHIFT) | bits]));
             }
         }
         assert_eq!(constant_words(top + 1, 256), None, "an address past 47 bits");

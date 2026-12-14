@@ -8998,13 +8998,17 @@ struct Presenter {
     panel: panel::Panel,
 }
 
+mod spacing;
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
     since: std::time::Instant,
     frames: u32,
-    #[cfg(feature = "diagnostics")]
-    copy_stats_frames: u64,
+    interval_frames: u64,
+    spacing: Option<spacing::Spacing>,
+    recorded: [u64; 3],
+    skipped_indirect: u64,
     drawn: u64,
     logged: std::time::Instant,
     /// The caption the window had, once read.
@@ -9017,9 +9021,12 @@ impl Meter {
         Meter {
             since: now,
             frames: 0,
-            #[cfg(feature = "diagnostics")]
-            copy_stats_frames: 0,
+            interval_frames: 0,
+            spacing: (cfg!(feature = "diagnostics") || crate::switch::on("VICTORY_PULSE"))
+                .then(spacing::Spacing::default),
             drawn: crate::draw::drawn(),
+            recorded: crate::draw::recorded_commands(),
+            skipped_indirect: 0,
             logged: now,
             caption: None,
         }
@@ -9038,11 +9045,12 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         crate::copystat::presented();
         self.frames += 1;
-        #[cfg(feature = "diagnostics")]
-        {
-            self.copy_stats_frames += 1;
+        self.interval_frames += 1;
+        let now = std::time::Instant::now();
+        if let Some(spacing) = &mut self.spacing {
+            spacing.presented(now);
         }
-        let elapsed = self.since.elapsed();
+        let elapsed = now.duration_since(self.since);
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
@@ -9051,7 +9059,7 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
-        (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+        (self.since, self.frames, self.drawn) = (now, 0, drawn);
         // Of a frame, ms preparing submissions and ms waiting for the GPU.
         let [cpu, gpu] = [0, 1].map(|i| {
             SUBMISSION_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames
@@ -9064,14 +9072,17 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
-        let indirect = crate::list::take_indirect() as f64 / frames;
+        let skipped = crate::list::take_indirect();
+        self.skipped_indirect += skipped;
+        let indirect = skipped as f64 / frames;
         // Same sampling window as the caption. Do not poll the driver or
         // request another set of counters for a live monitor.
-        #[cfg(feature = "diagnostics")]
-        tracing::info!(
-            "VIctory pulse frames={frames:.0} elapsed_us={} fps={fps:.3} ms={ms:.3} prep={cpu:.2} copy={copy_ms:.2} tex={texture_ms:.2} gpu_wait={gpu:.2} back={back_ms:.2} draws={draws:.0} dropped={dropped:.0} indirect={indirect:.0}",
-            elapsed.as_micros()
-        );
+        if self.spacing.is_some() {
+            tracing::info!(
+                "VIctory pulse frames={frames:.0} elapsed_us={} fps={fps:.3} ms={ms:.3} prep={cpu:.2} copy={copy_ms:.2} tex={texture_ms:.2} gpu_wait={gpu:.2} back={back_ms:.2} draws={draws:.0} dropped={dropped:.0} indirect={indirect:.0}",
+                elapsed.as_micros()
+            );
+        }
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let refused = BUDGET_NOTES[0].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -9153,8 +9164,17 @@ impl Meter {
         // Over the same frames as the counts above.
         #[cfg(feature = "diagnostics")]
         let drops = crate::pipeline::take_drops();
-        if self.logged.elapsed() >= std::time::Duration::from_secs(5) {
-            self.logged = std::time::Instant::now();
+        let interval = now.duration_since(self.logged);
+        if interval >= std::time::Duration::from_secs(5) {
+            self.logged = now;
+            let interval_frames = std::mem::take(&mut self.interval_frames);
+            let interval_us = interval.as_micros();
+            let spacing = self.spacing.as_mut().map(spacing::Spacing::report).unwrap_or_default();
+            let totals = crate::draw::recorded_commands();
+            let commands: [u64; 3] = std::array::from_fn(|i| totals[i].wrapping_sub(self.recorded[i]));
+            self.recorded = totals;
+            let [direct_cs, indirect_cs, indirect_graphics] = commands;
+            let skipped_indirect = std::mem::take(&mut self.skipped_indirect);
             tracing::info!(
                 "placed texture views: {} writes of another view of the texture a slot showed (it kept the old view until the new was made)",
                 crate::descriptor::host::KEPT_VIEWS.load(Ordering::Relaxed)
@@ -9248,7 +9268,7 @@ impl Meter {
                  dropped {dropped:.0} without a host pipeline ({making} being made) and \
                  {indirect:.0} indirect; heap buffers {picked:.1} passes {picked_ms:.1} ms;                  texture slots written so far: {placed} placed, {objects} of objects; \
                  textures picked by index: {picked_textures} uploaded so far ({picked_mb} MB), \
-                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}",
+                 {picked_waiting} waiting, {picked_away} passed over unmapped; depth textures with                  unordered access: {du0} made, bound as depth {du1}x, cleared as depth {du2}x,                  unordered views refused {du3}x; buffer views left null as the host would refuse them: {refused}; interval_frames={interval_frames} interval_us={interval_us}{spacing} direct_cs={direct_cs} indirect_cs={indirect_cs} indirect_graphics={indirect_graphics} skipped_indirect={skipped_indirect}",
                 picked_textures = crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
                 picked_mb = crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
                 picked_waiting = crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
@@ -9280,8 +9300,8 @@ impl Meter {
                     put[2] / 1e6,
                     put[3]
                 );
-                traffic::line(self.copy_stats_frames as f64);
-                crate::copystat::log(std::mem::take(&mut self.copy_stats_frames) as f64);
+                traffic::line(interval_frames as f64);
+                crate::copystat::log(interval_frames as f64);
                 for (why, n) in drops.iter().take(40) {
                     tracing::info!(
                         "dropped {:.1}/frame without a host pipeline: {why}",
@@ -9300,7 +9320,7 @@ impl Meter {
         }
         let Some(caption) = &self.caption else { return };
         let summary = format!(
-            "VIctory 4 GB | {fps:.1} FPS · {ms:.1} ms | prep {cpu:.1} · GPU wait {gpu:.1} · back {back_ms:.1} ms | {draws:.0} draws"
+            "VIctory 4 GB | {fps:.1} FPS · {ms:.1} ms | prep {cpu:.1} · GPU wait {gpu:.1} · back {back_ms:.1} ms | {draws:.0} draws | Dathi Build v10"
         );
         let mut text: Vec<u16> = summary.encode_utf16().collect();
         if !caption.is_empty()

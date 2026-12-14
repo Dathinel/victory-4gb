@@ -728,12 +728,13 @@ fn mesh_kept(pipeline: usize) -> bool {
     last.as_bytes().contains(&hash[15]) && (before.is_empty() || before.as_bytes().contains(&hash[14]))
 }
 
-/// Draws recorded on the host GPU since the last frame line.
+/// Direct graphics commands and graphics ExecuteIndirect calls recorded.
 static DRAWN: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_DRAWS: AtomicU64 = AtomicU64::new(0);
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    DRAWN.load(Ordering::Relaxed) + INDIRECT_DRAWS.load(Ordering::Relaxed)
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -983,11 +984,21 @@ fn dropped(pipeline: usize) {
     }
 }
 
-/// Dispatches run on the host so far.
+/// Count the recorded commands, not the number of groups or records
+/// the GPU eventually executes. Each call increments just one counter.
 static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+static INDIRECT_DISPATCHES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn dispatched() -> u64 {
-    DISPATCHED.load(Ordering::Relaxed)
+    DISPATCHED.load(Ordering::Relaxed) + INDIRECT_DISPATCHES.load(Ordering::Relaxed)
+}
+
+pub(crate) fn recorded_commands() -> [u64; 3] {
+    [
+        DISPATCHED.load(Ordering::Relaxed),
+        INDIRECT_DISPATCHES.load(Ordering::Relaxed),
+        INDIRECT_DRAWS.load(Ordering::Relaxed),
+    ]
 }
 
 /// What a render target or depth view of the host is made from: the host
@@ -4961,9 +4972,9 @@ impl State {
         // the window reads it with no barrier, and the next clamp moves it
         // back (`crate::indirect`).
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            INDIRECT_DISPATCHES.fetch_add(1, Ordering::Relaxed);
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            INDIRECT_DRAWS.fetch_add(1, Ordering::Relaxed);
         }
         true
     }

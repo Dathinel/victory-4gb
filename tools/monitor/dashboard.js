@@ -416,9 +416,17 @@ function sensors(gpu=deviceAt(cursor)){
 // Keep device readings separate from engine statistics. At a historical
 // cursor, only pair samples within the two-second polling period plus jitter.
 let nvHistory=[];
+// Samples imported from older readers can contain an unsigned wrap in
+// memory.used. Only physical totals are a hard bound. DXGI can go over budget.
+function deviceMemory(h){
+  return num(h?.gpuUsed)&&num(h.gpuTotal)&&h.gpuTotal>0&&h.gpuUsed>=0&&h.gpuUsed<=h.gpuTotal?h.gpuUsed:null;
+}
+function checkedDevice(h){
+  return h&&deviceMemory(h)!==h.gpuUsed?{...h,gpuUsed:null}:h;
+}
 function deviceAt(t,exact=false){
   if(!exact&&cursor===null){
-    if(mode!=='example')return gpu;
+    if(mode!=='example')return checkedDevice(gpu);
     t=source.rows.at(-1)?.t;
   }
   if(!num(t))return null;
@@ -426,7 +434,7 @@ function deviceAt(t,exact=false){
   for(const s of nvHistory){
     if(Math.abs(s.t-t)<=2500 && (!best||Math.abs(s.t-t)<Math.abs(best.t-t)))best=s;
   }
-  return best;
+  return checkedDevice(best);
 }
 function frameMs(r){
   if(num(r?.rate))return r.rate>0?1000/r.rate:null;
@@ -444,11 +452,12 @@ function tile(title,v,unit,hint,amount,max,color){
 }
 function memoryCard(r,h){
   const motor=num(r.own)&&r.budget>0;
-  const card=!motor&&num(h?.gpuUsed)&&h.gpuTotal>0;
+  const card=!motor&&num(deviceMemory(h));
   const title=card?'VRAM total · NVIDIA':'VRAM del motor';
   const used=card?h.gpuUsed:r.own,limit=card?h.gpuTotal:r.budget;
   const ratio=pct(used,limit);
-  const hint=num(ratio)?f(ratio)+' % de '+f(limit,0)+' MiB':num(used)?'Presupuesto sin medir':'Sin lectura disponible';
+  const hint=motor&&used>limit?f(ratio)+' % · '+f(used-limit,0)+' MiB sobre el presupuesto':
+    num(ratio)?f(ratio)+' % de '+f(limit,0)+' MiB':num(used)?'Presupuesto sin medir':'Sin lectura disponible';
   return {title,used,limit,ratio,hint};
 }
 function headline(row){

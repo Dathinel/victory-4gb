@@ -92,6 +92,12 @@ function ConvertFrom-VictoryGpuCsv([string]$Row) {
         # Some laptop drivers do not report power. Never substitute a zero.
         $sample[$names[$i]] = if ($ok -and ![double]::IsNaN($value) -and ![double]::IsInfinity($value)) { $value } else { $null }
     }
+    # A saturated card can report an unsigned wrap for memory.used.
+    # Keep clock, utilization and temperature from the same poll.
+    if ($null -eq $sample.gpuTotal -or $sample.gpuTotal -le 0 -or
+        $sample.gpuUsed -lt 0 -or $sample.gpuUsed -gt $sample.gpuTotal) {
+        $sample.gpuUsed = $null
+    }
     return $sample
 }
 

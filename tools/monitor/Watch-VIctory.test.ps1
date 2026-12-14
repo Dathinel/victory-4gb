@@ -8,6 +8,14 @@ if ($issues.Count) { throw $issues[0] }
 $parts = $tree.FindAll({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
     $n.Name -in @('ConvertFrom-VictoryGpuCsv','Get-VictoryGpuReading')},$false)
 foreach($part in $parts) { . ([scriptblock]::Create($part.Extent.Text)) }
+foreach ($bad in '17592181854079,4096','-1,4096','32,N/A','30,0','4097,4096') {
+    $r = ConvertFrom-VictoryGpuCsv "65,$bad,1912,67,39"
+    if ($null -ne $r.gpuUsed -or $r.clock -ne 1912 -or $r.temp -ne 67) { throw "invalid VRAM field $bad" }
+}
+foreach ($ok in '0','4096') {
+    $r = ConvertFrom-VictoryGpuCsv "65,$ok,4096,1912,67,39"
+    if ($null -eq $r.gpuUsed -or $r.gpuUsed -ne [double]$ok) { throw "bad boundary $ok" }
+}
 $state = @{delay=0;skip=0}
 $script:calls = 0
 function Get-VictoryGpuSample([string]$Exe) {

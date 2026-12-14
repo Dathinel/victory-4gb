@@ -67,6 +67,18 @@ test('launch preset has two measured runs and a synchronized GPU sample per inte
   assert.equal(run('nvHistory.length'),0);
   assert.equal(run('deviceAt(null)'),null);
 });
+test('wrapped NVIDIA memory is missing and a real DXGI overrun remains visible',()=>{
+  const {run}=dashboard();
+  run('nvHistory=[{t:120,clock:1912,temp:67,gpuUsed:17592181854079,gpuTotal:4096}]');
+  assert.equal(run('deviceAt(120,true).gpuUsed'),null);
+  assert.equal(run('deviceAt(120,true).clock'),1912);
+  assert.equal(run('memoryCard({},nvHistory[0]).ratio'),null);
+  assert.equal(run('memoryCard({own:3751,budget:3367},nvHistory[0]).hint.includes("384 MiB sobre el presupuesto")'),true);
+  assert.equal(run('memoryCard({own:3751,budget:3367},null).ratio>100'),true);
+  assert.equal(run('deviceMemory({gpuUsed:-1,gpuTotal:4096})'),null);
+  assert.equal(run('deviceMemory({gpuUsed:0,gpuTotal:4096})'),0);
+  assert.equal(run('deviceMemory({gpuUsed:4096,gpuTotal:4096})'),4096);
+});
 test('engine budgets and device totals are not mixed or extrapolated',()=>{
   const {run}=dashboard();
   const own=run('memoryCard({own:2700,budget:3000},{gpuUsed:3600,gpuTotal:4096})');

@@ -42,6 +42,30 @@ macro_rules! toggled {
     }};
 }
 
+/// An experiment enabled only by an explicit 1. Diagnostic builds can
+/// alternate the choice per phase, without looking up the name in a loop.
+#[cfg(windows)]
+#[macro_export]
+#[doc(hidden)]
+macro_rules! opt_in {
+    ($name:literal) => {{
+        static ENABLED: std::sync::OnceLock<Result<bool, u32>> = std::sync::OnceLock::new();
+        match *ENABLED.get_or_init(|| {
+            #[cfg(feature = "diagnostics")]
+            if let Some(bit) = $crate::ab::bit($name) {
+                return Err(bit);
+            }
+            Ok(std::env::var_os($name).is_some_and(|v| v == "1"))
+        }) {
+            Ok(on) => on,
+            #[cfg(feature = "diagnostics")]
+            Err(bit) => $crate::ab::on(bit),
+            #[cfg(not(feature = "diagnostics"))]
+            Err(_) => false,
+        }
+    }};
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_is_on;

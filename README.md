@@ -1,291 +1,135 @@
-# VIctory on a 4 GB laptop card
+# VIctory 4 GB · Dathi Build v9
 
-Two lines of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer that runs an Xbox
-Series title natively on Windows from files the user supplies, brought to one machine with little
-video memory and measured there:
+**14 December 2026** · RTX 3050 Laptop · Windows x64 · Direct3D 12 · Rust · [Source releases](https://github.com/Dathinel/victory-4gb/releases) · [Credits](#credits-and-license)
 
-- Windows 11, NVIDIA RTX 3050 Laptop GPU **4 GB** (32-lane waves), AMD Ryzen 7 7435HS, 24 GB RAM.
-- The title's Series S profile (`--console series-s`), 1920x1080.
+VIctory runs an Xbox Series title on Windows using files you supply. This fork measures what fits on a 4 GB laptop GPU and publishes the code, settings and frame times behind each result. You need your own game files. This independent project has no affiliation with the developer or publisher.
 
-**This repository contains no game files, code or assets.** You need your own copy of the game. It is
-not affiliated with or endorsed by the game's developer or publisher.
+**The target is 20 sustained FPS at the same graphics settings.** The best fixed-setting December run on the test route averaged **12.11 FPS**. A separate 72-second stretch with the boat stationary reached **15.84 FPS**. Driving, cutscenes and a stationary view have very different costs.
 
-## Where it stands (28 November 2026)
+**En español** · La meta es sostener 20 FPS sin reducir la calidad. Todavía hay tirones y fallos de iluminación en los rostros. [El panel local](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb/tools/monitor) permite seguir una partida y comparar sus tiempos con los de otra.
 
-On the machine above, branch `coolfox-4gb`:
+## Pick the right branch
 
-- **It plays through.** One 40-minute session with an Xbox controller, from the first scene
-  through the first mission and its chase to the boat mission in the open world, with no crash and
-  no device loss (median 4.0 fps then, before the gains below).
-- **About 10 fps standing still at the start of free play** with the release build (96 and 104 ms
-  a frame at about 3,500 draws, two runs; 8.7 to 9 fps with the diagnostics build, which is what
-  every number before 28 November was taken with), against 4.1 to 4.9 two days earlier. Driving a
-  boat was about 7 fps with the diagnostics build and is not measured again yet. Most of the gain
-  came from work that only serves ray tracing, which does not run on this card: a per-pass GPU
-  profile found it and a skip list removes it (issue #4, pull request #37). The rest is the
-  build: the title's recording threads spend over half their time inside the layer, and the
-  diagnostics counters sit in those paths (pull request #42). Build with
-  `cargo build --release -p victory`; the launcher takes that executable if it is there.
-- **The sea has its light.** The three water transmission programs that 32-lane cards refused now
-  translate (`VICTORY_WAVE_WIDE=last`, ported from fxceless/victory-fork pull request #1141): the
-  sea is a clear turquoise with the light through it instead of a dark grey-blue, for about 3 % of
-  the frame. The launcher sets it; `-NoWaterLight` leaves it out (pull request #39).
-- **Characters, clothes and props are there**: on a 4 GB card the tree admitted about 5,500
-  textures and then no more; at a quarter of their size about 10,000 fit in the same memory
-  (issue #3).
-- **The fog veil over interiors is gone** in three runs of three (issue #2, pull request #15).
+You are reading **`main`**. The default branch has its own launcher and code history. Use the first link below for the live monitor.
 
-To start it with all of that: `scripts\play-4gb.ps1 -Exe <your game executable>` on `coolfox-4gb`
-(`-Quality low|medium|high`, `-TextureScale 1|0.5|0.25`, `-NoWaterLight`, `-Show` to see what it
-would set).
+| Branch | Purpose |
+| --- | --- |
+| [`codex/fps20-4gb`](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb) | Window title, local telemetry, corrected pipeline diagnostics and opt-in timing experiments. The name refers to the performance target. |
+| [`codex/watch-ranges-4gb`](https://github.com/Dathinel/victory-4gb/tree/codex/watch-ranges-4gb) | Measured 4 GB build used in the December comparison below. |
+| [`coolfox-4gb`](https://github.com/Dathinel/victory-4gb/tree/coolfox-4gb) | Launcher and renderer baseline. Includes the 4 December memory changes. |
+| [`main`](https://github.com/Dathinel/victory-4gb/tree/main) | Separate fxceless-based line. For its build commands see [the main branch section](#running-main). |
 
-How the numbers are taken now: two runs driving the same route end in different places (3,700 to
-5,100 draws a frame) and differ by more than most changes do, so a change is compared with the boat
-standing still at the start of free play, which repeats within about 1 ms a frame. A batch of CPU-side
-ports that looked like 8.0 against 7.2 fps driving measured 112.3 against 112.0 ms that way: no gain
-(pull request #38).
+The [30 November release](https://github.com/Dathinel/victory-4gb/releases/tag/4gb-2026-11-30) predates the December changes. Build the desired branch from source. The Rust package and executable are still named `victory` and `victory.exe` so existing scripts continue to work.
 
-**Not good yet**
+## Build and run the 4 GB version
 
-- Speed: the card is the limit. It works about 77 ms of a 112 ms frame, spread over more than a
-  thousand kinds of small commands (no pass over 3 ms); cutting 10 ms of CPU time did not shorten
-  the frame. The card's memory is about a tenth over its budget and the game holds 15.6 of the
-  PC's 24 GB.
-- The first scene while it loads: full-white captures and untextured stand-in characters in some
-  runs. Fast cuts in cutscenes outrun the texture upload.
-- Water differed between identical runs before the change above: waves, a flat mirror, or white
-  all over (issue #21). Not looked at again since; underwater is not checked.
-- Interiors and night are clean but dark: indirect light is still missing.
-- Two compute programs still do not translate for 32-lane waves (`02384a60fda6f2d0`,
-  `6b82bc7d22016cb5`).
-
-It is not finished, and pull requests are what would move it fastest: see
-[Contributing](#contributing). If you have a 4 to 8 GB card, a run of yours with the numbers the
-log prints is a contribution: the form is under Issues.
-
-## The two branches
-
-| Branch | What it is | In the first gameplay scene, on this card | Picture |
-|---|---|---|---|
-| `main` | [fxceless/victory-fork](https://github.com/fxceless/victory-fork) `main` + pull requests and ports listed below | **5.4 to 6.7 fps** (145 to 185 ms a frame at about 4,400 draws) | clothes lit by the added ambient light, window glass right; skin and rooms still too dark |
-| `coolfox-4gb` | codec-d's `cool_fox` at `f4b48ad` (the leading public build on PortWatch until it was taken down) + the render-scale port | **about 7 fps** driving in open-world free play, 8.7 to 9 standing still (112 to 115 ms a frame), with the launcher's set, 5.2 to 5.5 in the first room before the last gains; 2.4 to 2.5 fps (400 to 418 ms) with its own NVIDIA launcher's set | the best here: face, neck, hair, clothes and walls lit; with the ray-tracing passes skipped the room is lit warm and the haze is gone (one run); daylight outdoors right |
-
-The two are not merged. A trial merge stops on 39 files and about 300 hunks, most of them in
-`crates/victory-gpu/src` (`host.rs` 91, `draw.rs` 39, `indirect.rs` 30, `descriptor/host.rs` 26,
-`shadow.rs` 23, `watch.rs` 22). They share a base (`a26859f`, 25 November 2026).
-
-### `coolfox-4gb` on a small card: which of its switches cost the card
-
-With the switch set of that tree's own NVIDIA launcher (`Play-VIctory.cmd pareto-residency`) this
-card is about 97 % busy and the frame waits for it: 344 to 370 ms "on the GPU" of a 400 to 425 ms
-frame, 2.4 fps. That does not move with the render scale, with the ray-tracing resolve passes
-skipped, with depth of field and autofocus skipped, or with `VICTORY_CARD_STEPS=0 VICTORY_RELAY=1
-VICTORY_CARD_BUFFERS_MIN_KB=1024`.
-
-With only `VICTORY_LEVELS_ON_DEMAND=1 VICTORY_TEXTURE_NO_WAIT=1` the same tree, same scene, runs at
-224 to 228 ms a frame (142 to 150 ms on the GPU, 84 to 90 ms copying back): 4.4 to 4.6 fps. Adding
-`VICTORY_AMBIENT=0.8 VICTORY_AMBIENT_AIR=1.5` costs nothing measurable and lights the clothes and
-the neck. Adding `VICTORY_THIN=1 VICTORY_JOIN_PARTS=8 VICTORY_UPLOAD_AHEAD=1 VICTORY_SHOW_AFTER=1
-VICTORY_MAP_THREADS=1 VICTORY_CARD_AWAKE=1` on top: 238 to 240 ms, so not those either.
-
-Measured since: the seven remaining switches are not it either (with `VICTORY_RELAY_COPY=1
-VICTORY_CARD_REHASH_RUNS=1 VICTORY_JOIN_COPIES=1 VICTORY_INDIRECT_WINDOW=1 VICTORY_INDIRECT_BATCH=2`
-added the frame is 204 to 208 ms, 4.8 to 4.9 fps). What loads the card is `VICTORY_CARD_STEPS=2`
-and/or `VICTORY_CARD_BUFFERS_MIN_KB`; the continuation's 4 GB launcher, which keeps them, runs at
-2.2 to 2.8 fps here.
-
-The set this card runs best with so far:
-
-```
-VICTORY_LEVELS_ON_DEMAND=1 VICTORY_TEXTURE_NO_WAIT=1 VICTORY_AMBIENT=0.8 VICTORY_AMBIENT_AIR=1.5
-VICTORY_RELAY_COPY=1 VICTORY_CARD_REHASH_RUNS=1 VICTORY_JOIN_COPIES=1 VICTORY_INDIRECT_WINDOW=1
-VICTORY_INDIRECT_BATCH=2 VICTORY_NAN_SCRUB=1 VICTORY_TEXTURE_DROP_MIPS=2 VICTORY_BAKE_SOURCES=full
-VICTORY_UPSCALER=6 VICTORY_RENDER_SCALE=0.5 VICTORY_AMBIENT_SETTLE=250,3 VICTORY_AMBIENT_MARCH=3
-```
-
-(with `VICTORY_SKIP_PIPELINES` set to the lists in `scripts/rt_off_hashes.txt` and
-`scripts/rt_work_off_hashes.txt` of `coolfox-4gb`; `scripts/play-4gb.ps1` there sets all of it.)
-
-184 to 192 ms a frame (98 to 111 ms on the GPU, 65 to 67 ms preparing), 5.2 to 5.5 fps, about
-3,350 of 3,300 MB of card memory budgeted, no banding from the dropped texture level
-(`VICTORY_NAN_SCRUB` and `VICTORY_TEXTURE_DROP_MIPS` are miaohaixiang1-netizen's commits, picked
-from cool-fox-12gb). Adding `VICTORY_SKIP_PIPELINES` with the list in
-[`scripts/rt_off_hashes.txt`](scripts/rt_off_hashes.txt) (trustno1-coder's, 1,034 programs of the
-ray-traced passes) keeps the speed (5.3 to 5.4 fps) and, in the one run so far, gave the best
-picture on this card: character and room lit, the white haze gone. One run only; the character's
-light varies between identical runs, so this needs repeating.
-
-A dead end worth knowing: `VICTORY_GPU_TIMING=1` named one group of lists at about 113 ms a frame
-([`docs/coolfox-113ms-group.txt`](docs/coolfox-113ms-group.txt): depth of field, autofocus, the
-scattering diffusion hierarchy, TAA utilities, a wind-field copy). Skipping the depth-of-field and
-autofocus programs of that group changed the frame by about 10 ms. The timing run sends lists one
-at a time and does not show where the time of a normal run goes.
-
-## What is missing
-
-- **Light in shadow.** The title's ray-tracing structure builder does not run on 32-lane cards, so
-  every ray misses. `main` skips the passes that turn those misses into white haze and adds a
-  stand-in ambient light (`VICTORY_AMBIENT`, from cool_fox). Rooms stay too dark.
-- **Skin and late textures.** Some runs show a character's skin pure black, flat untextured
-  figures, a face of uninitialised pixels or flat water; others, same settings, show none of it. A
-  target dump of one black-skin frame has skin albedo 0 in the G-buffer (lips, eyes, hair and
-  clothes are there): the texture had no host copy on a full 4 GB card. `VICTORY_BAKE_SOURCES=full`
-  (UwUCammie's fork pull request #1264, ported here) takes bake draws sampling a missing texture
-  from 104 of 107 to 0 of 111, which is necessary and not enough.
-  The rule behind it: on a 4 GB card the tree lets title textures fill a quarter of the budget
-  (about 840 MB) and then never admits more, with 6 to 7.5 GB of them waiting and no eviction.
-  `VICTORY_TEXTURE_DROP_MIPS=2` puts about twice the textures in the same bytes: in two runs of
-  two the boat cutscene has every face and a patterned shirt that had been black in about twenty
-  runs before. The loading of the first scene is still wrong (white captures, untextured
-  stand-ins). Issue #3 has the numbers and the code changes that would fix it properly.
-- **Interiors and night.** The green-brown fog veil over interiors is located and, in three runs
-  of three, gone with `VICTORY_AMBIENT_SETTLE=250,3 VICTORY_AMBIENT_MARCH=3` (pull request #15,
-  the measurements in issue #2). It travelled the title's ray-marched in-scatter, which nothing
-  bounded, and the stand-in's mean of the room lagged seconds behind every cut at 4 to 6 fps, so
-  identical runs came out veiled (about 7 in 10) or clean. Ray-tracing switches had nothing to do
-  with it: six runs of them are in issue #2. Still open: full-white captures while the first scene
-  loads (fewer, not gone), and interiors are clean but dark, since indirect light is still missing.
-- **Run-to-run variance.** Whether the player character is lit differs between identical runs (also
-  reported on an RTX 5070 Ti in fork pull request #799). One run proves little; the numbers above
-  are from one run each unless said.
-- Hair is dithered (it wants the temporal resolve); two 64-lane compute programs are still refused
-  (`02384a60fda6f2d0`, `6b82bc7d22016cb5`; the three of the water translate since pull request #39).
-
-## Build and run
-
-Windows 11 x64, a card with Direct3D 12, shader model 6.6 and mesh shaders, the pinned Rust
-toolchain (`rust-toolchain.toml`) and the MSVC build tools with a Windows SDK.
-
-On `coolfox-4gb` (the branch to play on a 4 GB card):
+Use Windows 11 x64, a CPU with AVX2, Visual Studio C++ build tools, a Windows SDK and Rust via rustup. The repository pins Rust 1.98.1. The GPU needs Direct3D 12, Shader Model 6.6 and mesh shaders.
 
 ```powershell
-git checkout coolfox-4gb
-cargo build --release -p victory
+git clone --branch codex/fps20-4gb https://github.com/Dathinel/victory-4gb.git
+cd victory-4gb
+cargo build --release --locked -p victory
 ```
 
-Then double-click `Launch-4GB.cmd` (a small window: the game's executable, a profile, texture and
-render scale, the sea's light, a saved scene to start from), or from a prompt:
+Run `Launch-4GB.cmd` for the graphical launcher, or set your own executable path below. The first command with `-Show` previews the settings. The next starts the game.
 
 ```powershell
-scripts\play-4gb.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+$Game = 'D:\Games\MyDump\game_scarlett_master.exe'
+$VictoryOptions = 'VICTORY_OUTPUT=1280x720;VICTORY_CARD_BUFFERS_MIN_MB=1;VICTORY_CARD_BUFFERS_MB=640;VICTORY_TEXTURE_BUDGET_MB=600;VICTORY_CARD_STEPS=1'
+.\scripts\play-4gb.ps1 -Exe $Game -Quality medium -More $VictoryOptions -Show
+.\scripts\play-4gb.ps1 -Exe $Game -Quality medium -More $VictoryOptions
 ```
 
-The script sets the switches the figures above were measured with and prefers the release build,
-which is 9 to 16 % faster a frame here than the diagnostics one. `-Show` prints the switches and
-starts nothing.
+At 1280 × 720 output, medium renders internally at 640 × 360. It uses 0.5 internal render scale, 0.25 texture scale per dimension and water transmission lighting. The extra switches above set 1280 × 720 output, 1–640 MiB card buffers, a 600 MiB texture budget and GPU fills. These are the tested values. The low preset reduces draw distance and other effects. It was excluded from this comparison.
 
-### The first run, and when it stops in the first cutscene
+First runs may be slow while shaders and pipelines compile. The launcher normally removes the early pipeline list before launch to avoid sky and lighting artifacts. `-KeepEarly` preserves that list. To reproduce the measurements, keep the shader cache warm, use a separate save copy, and avoid concurrent GPU workloads.
 
-The first run translates every shader and makes every pipeline as the title asks for them: it is
-slow and stutters for some minutes, and the cache it leaves makes later runs start as measured.
+## Live measurements
 
-- **The run ends by itself in the first cutscene or while loading.** The title ends itself when its
-  main loop has not ticked for 30 s, which a cold cache can reach. Since 28 November (pull request
-  #50) the release build keeps that watchdog off and the launcher asks for it (`VICTORY_POKE`):
-  update (`git pull`), build again, start again. The cache made so far is kept.
-- **With 16 GB of RAM or less** the system can run out of committed memory in the same place: a
-  fixed page file of 32 GB on the SSD, and the browser closed, is what other forks for small
-  machines recommend. This has not been measured here (the test machine has 24 GB).
-- If it still stops, the last 30 lines of the log (text, no screenshots of the game) in an issue
-  here are what tells the cases apart.
+The new title bar reads **VIctory 4 GB**. It shows FPS, frame time, submission preparation, GPU wait, readback and draws once per second. The [companion dashboard](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb/tools/monitor) is a separate local page so it does not draw over the game. It can compare two logs, highlight slow intervals, pin a reference, and export a PNG summary or CSV. The built-in examples contain the numerical reports from the v8 and v9 runs below. The p90 shown in the panel is computed over interval averages, not individual frame times. Choose a matching scene and graphics profile. A missing measurement appears as a dash.
 
-On `main` the build is `cargo build --profile diag -p victory --features diagnostics`, because
-there the ray-tracing skip list is a diagnostics switch.
+For the diagnostic build, use two PowerShell 7 windows in the monitoring checkout. Set `$Game` and `$VictoryOptions` as above. Start a new log in the first window, then start the reader in the second after the log exists.
 
-Switches added or ported here (all off unless the script sets them):
+```powershell
+cargo build --release --locked -p victory --features diagnostics
+$env:VICTORY_LOG = 'info'
+.\scripts\play-4gb.ps1 -Exe $Game -Quality medium -More $VictoryOptions 2> .\victory-session.log
+```
 
-| Switch | What it does | From |
-|---|---|---|
-| `VICTORY_RENDER_SCALE=<f>`, `VICTORY_OUTPUT=<w>x<h>` | the title's internal render scale and its real output size (patches to the 1.0.2.1 executable, compared byte for byte first) | avatarmanz/VIctory-7900XTX; the title patches from ZigZagBoi1/ScarlettPort and fork pull request #53 |
-| `VICTORY_AMBIENT`, `VICTORY_AMBIENT_AIR` | a stand-in for the title's traced indirect light | codec-d/cool_fox (`82ca134`, `7da523a`) |
-| `VICTORY_SKIP_PIPELINES` with `scripts/rt_off_hashes.txt` | skips the ray-tracing resolve and traced-shadow passes | the list is trustno1-coder/VIctory-NVIDIA's |
-| `VICTORY_BLEND_INT_OFF=1` | blending off for integer render targets, which Direct3D 12 refuses | here (fork pull request #1162; #51 fixes the same) |
-| `VICTORY_FULLSCREEN=1\|borderless` | a framed window as large as the work area, or a frameless one over the display | here |
-| `VICTORY_TEXTURE_BUDGET_MB` floor | the texture floor follows the budget on small cards | here (fork pull request #1122) |
+```powershell
+.\tools\monitor\Watch-VIctory.ps1 -Log .\victory-session.log
+```
 
-On `main`, half render scale is worth about 13 % (165-190 ms to 145-157 ms).
+Use a fresh log filename for each run. If your shell wraps stderr lines, redirect the PowerShell process from a parent shell or capture native stderr directly. The dashboard reads the game log and optionally samples GPU 0 with `nvidia-smi` every two seconds. Use `-NoGpu` to skip hardware sampling. Press Ctrl+C to stop the reader. The dashboard does not change clocks or launch a server. Diagnostic builds add overhead. Rebuild without `--features diagnostics` for normal play.
 
-On `coolfox-4gb` with the Series S profile the render scale is the upscaler's, and which upscaler
-matters. Same boat scene, one run each, against 4.4 to 4.5 fps (140 to 147 ms on the GPU):
+## Results on 14 December
 
-- `VICTORY_RENDER_SCALE=0.5` alone: nothing (the Series S profile picks FidelityFX, which that
-  switch does not reach).
-- `VICTORY_FFX_SCALE=0.5`, and `VICTORY_OUTPUT=1280x720`: the title divides by zero 49 to 90 s in
-  (its FSR4 tables are for one resolution only). Do not use them on Series S.
-- **`VICTORY_UPSCALER=6 VICTORY_RENDER_SCALE=0.5`** (the title's own upscaler at half scale):
-  **5.2 to 7.0 fps**, 63 to 118 ms on the GPU. The picture is softer, the far background most.
-- Skipping the seven compute programs fork issue #1278 names: nothing in this scene (they do not
-  run in it). `VICTORY_TEXTURE_BUDGET_MB=1024`: within the noise.
+**Machine** · RTX 3050 Laptop GPU with 4 GB VRAM, Ryzen 7 7435HS, 24 GB system memory, Windows 11 Pro. Series S, medium, 1280 × 720 output. The December benchmark used Rust 1.100.0, x86-64-v3 and release builds with diagnostics. No frame generation.
 
-## Measured and ruled out on this card
+| Build and setting | Presented frames | Seconds | Average FPS | Lowest interval | Intervals above 14 FPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [c4a0f0b](https://github.com/Dathinel/victory-4gb/commit/c4a0f0b1e337c5395af7cb91610e996f4651779e), baseline | 1,605 | 161.65 | 9.93 | 3.07 | 2/30 |
+| Same build, GPU fills on | 1,868 | 156.91 | 11.91 | 6.93 | 4/30 |
+| [aa03d6a](https://github.com/Dathinel/victory-4gb/commit/aa03d6a6988adaa62828782ed6ba80501ea79fe4), GPU fills on | 1,906 | 157.38 | **12.11** | 5.74 | 8/30 |
+| Same build plus texture queue hints | 1,856 | 159.04 | 11.67 | 4.77 | 8/30 |
 
-- `VICTORY_TEXTURE_BUDGET_MB`: 1024 → 154 ms, 1536 → 186 ms, 2048 → 272 ms a frame; sharper textures
-  with more.
-- More host copies in the card's memory (`VICTORY_CARD_BUFFERS_MIN_KB=64`): no gain. Fewer
-  (`VICTORY_CARD_BUFFERS_MB=128`): 30 % slower.
-- `VICTORY_ABSENT_ONCE` with `VICTORY_ABSENT_MS=told`: questions to Windows fall from about 890,000
-  to about 50 per 20 s; no frame gain seen.
-- The loose-LDS fallback of fork pull request #799 builds 4 of the 6 compute programs this card
-  refuses; the picture washed out in two runs with all four built, and not in either half.
-- Another project's 25 fps claim on a 16 GB card is 2.4 fps here (`coolfox-4gb`).
-- 28 November, `coolfox-4gb`, the boat standing still (about 3,500 draws, 111.5 to 112 ms a frame
-  without any of these; pull request #38 has the runs):
-  - CPU-side ports (`VICTORY_WC_NO_BACK`, `VICTORY_FAULT_UNLOCKED`, `VICTORY_GUARD_HOT`,
-    `VICTORY_SYNC_IN_PLACE`, `VICTORY_SPANS_QUICK`, `VICTORY_SYNC_FINE`): 8 ms a frame less copying
-    back, the frame the same (112.3 ms).
-  - Windows of title memory on the card with fewer textures (`VICTORY_CARD_WINDOWS_MB=1024
-    VICTORY_TEXTURE_BUDGET_MB=300`): 114.7 ms.
-  - `VICTORY_RENDER_SCALE=0.4`: slower, 126.3 ms, the card 95 % busy.
-  - Skipping the whole `sr_tracing` family (40 programs): 2 ms less, and black blocks over the sea.
-  - No single pass is left to skip: the card's 76.5 ms a frame are spread over 1,068 kinds of
-    command, the largest 3.1 ms. The "alias copy" that read 11.5 ms in an earlier profile is 2.6 ms
-    (its timing interval was not closed).
+These runs start at the first report with no pending pipelines after the underwater light shader first binds. Each covers 30 successive reports, roughly five seconds each. FPS equals total presented frames divided by elapsed wall time, including stalls. One pass per setting and changing cache contents limit what can be inferred from the difference between 11.91 and 12.11. A separate local experiment combining texture and decode changes averaged 10.27 FPS and was excluded from the build.
+
+**Stationary boat, next 14 intervals only.** With GPU fills enabled, the new build reached 15.46 FPS over 72.11 s without queue hints and 15.84 FPS over 72.73 s with them. The lowest interval was 14.46 and 14.93 FPS respectively. The combined 44-interval averages were **13.16** and **12.98 FPS**. The higher stationary number does not represent boat travel. The [November measurements](https://github.com/Dathinel/victory-4gb/blob/ed8e707bc8a2deb79486764cab27d293d8fa8967/README.md) used a different setup.
+
+### Dathi Build v9 · live telemetry and A/B results
+
+[2a69da3](https://github.com/Dathinel/victory-4gb/commit/2a69da3bd04e4e352af1a4db9c1e51c753b42127) adds the window readout and the [local dashboard](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb/tools/monitor). The dashboard version identifies the tool. Record the game build separately when comparing captures.
+
+| Window, same medium settings | Frames | Seconds | Average FPS | Lowest interval | Intervals above 14 FPS |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Route, first 30 reports | 1,813 | 157.88 | 11.48 | 6.06 | 6/30 |
+| Stationary boat, next 30 | 2,357 | 155.20 | 15.19 | 13.78 | 29/30 |
+| Both windows | 4,170 | 313.08 | 13.32 | 6.06 | 35/60 |
+
+This run alternated four configurations, using `VICTORY_AB=6,VICTORY_RELAY_EACH,VICTORY_HEAP_SYNC_ON_WAIT`. The stationary stretch is longer than in v8. Compare the first 30 reports separately. **No interval reached 20 FPS.** The slowest route interval had 49% queue occupancy and 62.5 ms per frame with no VIctory work queued. Queue occupancy and total GPU utilization are different counters.
+
+The first switch lets the CPU observe the first ready signal before processing later readbacks. The second can wake the descriptor worker during a read wait. Both default to off. Across six complete stationary cycles, excluding the first second of each phase, the control averaged approximately 15.21 FPS, the first switch 15.23, the second 15.17, and both 15.37. These estimates weight the rounded phase times by frame count. Both switches together beat the control in only three of six cycles. There is no demonstrated sustained speedup.
+
+A separate command timing pass on `aa03d6a` with `VICTORY_GPU_TIMING=batch` and `VICTORY_TIMER_LOG=1` measured 51.03 ms per frame across GPU commands in ten stationary reports. Indirect commands took 27.16 ms and dispatch took 19.01 ms. The instrumentation itself slows the run. These timings describe where GPU work goes, and cannot predict a frame rate if a pass is changed.
+
+**Verification** · 423 GPU crate tests passed, plus one separately selected GPU test. The monitor passed 12 Node tests. The Windows title, NVIDIA reader, offline HTML and PNG export were checked locally. Neither the diagnostic build nor the dashboard is required for the regular title bar.
+
+## Changes and limitations
+
+- **14 Dec** · Added a local performance monitor and separated intentionally excluded pipelines from those still being compiled. The title and monitor changes live in `codex/fps20-4gb`.
+- **14 Dec** · [aa03d6a](https://github.com/Dathinel/victory-4gb/commit/aa03d6a6988adaa62828782ed6ba80501ea79fe4) reuses page coverage, tracks pending texture readbacks and adds `VICTORY_TABLED_BITS=1` to bypass the queue lock on known-empty slots. It remains off by default.
+- **14 Dec** · [c4a0f0b](https://github.com/Dathinel/victory-4gb/commit/c4a0f0b1e337c5395af7cb91610e996f4651779e) merges overlapping readbacks in place and indexes larger batches.
+- **4 Dec** · [Launcher tuning](https://github.com/Dathinel/victory-4gb/pull/66) enabled the page guard work and reserved 1 GiB for render targets.
+- **November** · [Water lighting](https://github.com/Dathinel/victory-4gb/pull/39) and [ray tracing work selection](https://github.com/Dathinel/victory-4gb/pull/37) established the visual baseline.
+
+Faces can still render black, some materials arrive late, and interior lighting is incomplete. The 4 GB profile omits rays that cannot be resolved on this path. One Wave64 compute shader used for decal relocation still fails to translate in the measured public builds. Loading and scene changes can cause long stalls.
+
+## Running main
+
+In a checkout of `main`, use its own launcher. Its `-Scale` argument and its diagnostics build differ from the 4 GB launcher.
+
+```powershell
+cargo build --locked --profile diag -p victory --features diagnostics
+.\scripts\play-4gb.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Build diag -Scale 0.5
+```
 
 ## Contributing
 
-Pull requests and issues are welcome on this repository, against `coolfox-4gb` (the line that is
-played) or `main`. Small ones are merged fastest. What would help most, in order:
+Report your commit, GPU and VRAM, driver, output size, scaling, cache state, scene, timing window and visible regressions. Compare matched routes and disclose dropped work. Keep the original authors and source links when porting changes. Share text and numerical results only. Keep game files, captures, dumps, private logs and keys out of issues and commits.
 
-1. **Interiors and night on 32-lane cards**: where the fog veil over interiors comes from (see
-   "What is missing"); an indirect-light stand-in for rooms; skin that reads the probe atlas only traced passes fill (Linox-IDK/LNX-victory
-   `0f9a071` fills it with the ambient value); the
-   ambient stand-in settling by time instead of by frame (avatarmanz `b4ba4bb`, `9576c45`); traced
-   reflections clamped to the ambient estimate (avatarmanz pull request #314).
-2. **Card time**: the frame waits 100 to 150 ms for a 4 GB card. Which compute passes can be thinned
-   or run at lower resolution without losing the picture (fxceless issue #1278 names seven).
-3. **Memory**: the tree keeps 3,072 MB of the card for render targets
-   (`VICTORY_CARD_ROOM_FOR_TARGETS_MB`), and they hold about 1,350 MB here; a default that follows
-   the card (as bolado-dev/mandy-port's `55b3635` does) is untested here.
-4. **Measurements from other small cards** (4 to 6 GB, NVIDIA or AMD): frame time, the log's
-   one-second summary line, and what the picture does. Text and numbers.
+## Credits and license
 
-Rules: no game files, captures of the game, dumps or keys in issues, pull requests or commits; keep
-the authors of commits you bring from elsewhere (GPL-3.0-or-later) and say where they are from; say
-what you measured and on what, and what you did not test. Results that say "this did not help" are
-as welcome as fixes: several are listed above.
+[Marvisak and the VIctory contributors](https://github.com/Marvisak/VIctory) built the loader, runtime, Direct3D 12 backend and shader recompiler. The two development lines retain separate histories.
 
-## Credits
+- `main` builds on [fxceless/victory-fork](https://github.com/fxceless/victory-fork) (hyphennn), whose [README](https://github.com/Dathinel/victory-4gb/blob/ed8e707bc8a2deb79486764cab27d293d8fa8967/README.fxceless.md) is archived here. Contributors include Kyle Soderlund (#1081, #798), sedzz (#1002, #592, #156, including a commit by ryotdev), Massive-Adrian (#799), Garu667 (#1261) and LeonardoS11 (#1260). UwUCammie's skin-bake texture uploads (#1264) also reached `coolfox-4gb`.
+- codec-d/CGBJ built `cool_fox` and its GPU residency system. `coolfox-4gb` includes [DoubleGhosty's continuation](https://github.com/DoubleGhosty/cool_fox) and miaohaixiang1-netizen's NaN and mip controls. [AvatarManz](https://github.com/avatarmanz/VIctory-7900XTX) contributed threaded recording, renderer ports and scaling, with resolution patches from [ZigZagBoi1](https://github.com/ZigZagBoi1/ScarlettPort). [trustno1-coder](https://github.com/trustno1-coder/VIctory-NVIDIA) identified the ray-tracing passes behind the haze.
+- [DexNom](https://github.com/DexNom/VIctory) worked on shaders, ray tracing and sparse textures. [Belobug](https://github.com/Belobug/VIctory-Belobug-AMD) contributed lighting and blending fixes, with pipeline work including romainhedouin. [myokex](https://github.com/myokex/victory-amd), Spexivus, joroyt and tightfall improved page guards. Joshua Odom corrected kernel reads. Geckomacabre and cxy0072019-sketch contributed texture readback. HLVM04, atmacafuat and tippythetaidum provided measurements and corrections. Thanks also to [FQY55kai](https://github.com/FQY55kai/ZJOU-VICTORY).
 
-Everything here stands on other people's work, and the commits keep their authors.
+[Dathinel](https://github.com/Dathinel) integrated and tested the 4 GB profiles with [Claude Code](https://claude.com/claude-code) and [Codex](https://openai.com/codex/). On `codex/watch-ranges-4gb`, [`c4a0f0b`](https://github.com/Dathinel/victory-4gb/commit/c4a0f0b1e337c5395af7cb91610e996f4651779e) merges readback ranges. [`aa03d6a`](https://github.com/Dathinel/victory-4gb/commit/aa03d6a6988adaa62828782ed6ba80501ea79fe4) adapts page lookup ideas from Larp's [eyyun](https://github.com/larpcity/larp/commit/56e8ad001364c9a73f36d90db61b56c558f78ed6) and [talfour](https://github.com/larpcity/larp/commit/7d96eac33d2390e20879d9e961f6e989e25ab0ab) and the optional texture queue check from [ImTaneax](https://github.com/ImTaneax/VIctory-RTX3050-4gb/commit/de30f88687931d1d4b3c9e72d96b26e5312b513e).
 
-- [Marvisak/VIctory](https://github.com/Marvisak/VIctory): the compatibility layer itself.
-- [fxceless/victory-fork](https://github.com/fxceless/victory-fork) (hyphennn): the base of `main`.
-  Its README is kept as [README.fxceless.md](README.fxceless.md).
-- codec-d (`cool_fox`) and [avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX):
-  the base of `coolfox-4gb`; the ambient light and the render-scale switches on `main`.
-- [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA): the ray-tracing
-  skip list and the explanation of the white haze.
-- Fork pull requests merged on `main` with their authors' commits: #1081 and #798 (Kyle
-  Soderlund), #1002, #592, #156 (sedzz, with a commit by ryotdev), #799 (Massive-Adrian), #1261
-  (Garu667); and, through `main` of the fork, #1260
-  (LeonardoS11) and #1264 (UwUCammie).
-- UwUCammie: the skin-bake source upload (fork pull request #1264), ported to `coolfox-4gb`.
-- miaohaixiang1-netizen (cool-fox-12gb): `VICTORY_NAN_SCRUB` and `VICTORY_TEXTURE_DROP_MIPS` on
-  `coolfox-4gb`; the DoubleGhosty/cool_fox continuation, merged there.
-- HLVM04, atmacafuat and tippythetaidum for measurements and corrections in the fork's threads.
+The v9 relay option draws on Claude Code’s local m-relay experiment. Codex implemented and tested the instrumentation, opt-in scheduling changes and dashboard for Dathinel.
 
-Measured, merged and written with AI assistance (Claude Code and Codex) on the machine above.
+The code uses [GPL-3.0-or-later](LICENSE). The [asset policy](https://github.com/Dathinel/victory-4gb/blob/aa03d6a6988adaa62828782ed6ba80501ea79fe4/docs/asset-policy.md) excludes `crates/victory-formats/src/bcpack-tables.bin` from that license. Upstream consulted [ivall's XCL](https://github.com/ivall/xcl) (GPL-2.0-only) for behavior only. No XCL code is included.
 
-## License
-
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE).
+Original READMEs with full credits and upstream links are preserved at [`main` · `ed8e707`](https://github.com/Dathinel/victory-4gb/blob/ed8e707bc8a2deb79486764cab27d293d8fa8967/README.md) and [`coolfox-4gb` · `fcf6ab3`](https://github.com/Dathinel/victory-4gb/blob/fcf6ab3074e84152277c7d8b1b8f6be21b0ba47a/README.md).

@@ -114,6 +114,7 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+mod water_init;
 mod water_tile_slots;
 
 use crate::dxbc::{Container, FourCC};
@@ -477,6 +478,61 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    let run = |keep| emit_forms(c, native, p, st, io, res, keep);
+    if water_init_enabled()
+        && let Some(water) = water_init::identify(c.digest, native)
+    {
+        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let result = water_init::scoped(water, || {
+            // Never select an approximate form merely to keep the branch.
+            // On a miss retry the prior branch policy, still with safe LDS.
+            if let Some(pc) = water.keep()
+                && let Ok(shader) = run(Some(pc))
+            {
+                if why {
+                    eprintln!("WATER-INIT {water:?}: LDS + keep EXEC skip at {pc:#x}");
+                }
+                return Ok(shader);
+            }
+            let lds = run(None);
+            if why {
+                eprintln!("WATER-INIT {water:?}: {}", if lds.is_ok() { "LDS only" } else { "fallback" });
+            }
+            lds
+        });
+        if result.is_ok() {
+            return result;
+        }
+    }
+    // Keep every program the unmodified translator supports.
+    run(None)
+}
+
+/// Optional repair of water depth and inactive LDS reads on 32-lane hosts.
+pub fn water_init_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WATER_INIT").is_some_and(|v| v == "1"))
+        && lower::host_max_wave() == 32
+        && group_sync() != 0
+}
+
+/// The cache can check the header before unpacking the native program.
+pub fn water_init_candidate(container: &[u8]) -> bool {
+    water_init_enabled()
+        && container.get(4..20)
+            .and_then(|b| <[u8; 16]>::try_from(b).ok())
+            .and_then(water_init::candidate).is_some()
+}
+
+fn emit_forms(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    keep: Option<usize>,
+) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
@@ -515,6 +571,7 @@ pub fn emit(
         // The decal lists feed later atomic operations. Never fall back to
         // approximate half-wave results for the replacement scan.
         let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom")
+            || keep.is_some()
             || (defrag_scan_enabled() && defrag_scan::candidate(c) && defrag_scan::installed(native));
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
@@ -563,9 +620,13 @@ pub fn emit(
             };
             Some((p, st, io, res))
         };
+        let strip = |deep| match keep {
+            Some(pc) => ir::without_skips_except(p, deep, Some(pc)),
+            None => ir::without_skips(p, deep),
+        };
         let forms = [
             ("without early-outs", form("without early-outs", ir::without_early_outs(p))),
-            ("without skips", form("without skips", ir::without_skips(p, false))),
+            ("without skips", form("without skips", strip(false))),
         ];
         for (name, f) in &forms {
             if let Some((p, st, io, res)) = f {
@@ -610,7 +671,7 @@ pub fn emit(
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
                 let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-                let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+                let deep = if deep_on { form("without skips, scalars followed", strip(true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
                     report("without skips, scalars followed", &again);
@@ -687,7 +748,7 @@ pub fn emit(
         // already take keep their barrier-free form.
         if wide_option.as_ref().is_some_and(|v| v == "last") {
             let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
-            let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
+            let deep = if deep_on { form("without skips, scalars followed", strip(true)) } else { None };
             let bases = [
                 deep.as_ref().map(|f| &f.0),
                 forms[1].1.as_ref().map(|f| &f.0),

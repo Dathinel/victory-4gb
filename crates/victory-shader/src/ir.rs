@@ -778,6 +778,12 @@ pub(crate) fn without_early_outs(p: &Program) -> Option<Program> {
 /// That leaves out most of the skips of the title's large lighting programs, whose bodies
 /// are then code every lane runs.
 pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
+    without_skips_except(p, deep, None)
+}
+
+/// As above, preserving a known skip over a loop which can stall with
+/// EXEC empty. The exception is a byte offset in the original program.
+pub(crate) fn without_skips_except(p: &Program, deep: bool, keep: Option<usize>) -> Option<Program> {
     let n = p.blocks.len();
     let ends = |b: usize| {
         p.blocks[b].exit == Exit::End
@@ -893,7 +899,9 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
         let Exit::Branch { taken, not_taken } = p.blocks[b].exit else {
             continue;
         };
-        if !p.blocks[b].insts.last().is_some_and(|i| i.name() == "s_cbranch_execz") {
+        if !p.blocks[b].insts.last().is_some_and(|i| {
+            i.name() == "s_cbranch_execz" && keep != Some(i.machine.offset)
+        }) {
             continue;
         }
         if ends(taken) || skipped(b, taken, not_taken).is_some() {
@@ -1735,6 +1743,31 @@ mod tests {
             .iter()
             .filter(|b| b.insts.last().is_some_and(|i| i.name() == "s_cbranch_execz"))
             .count()
+    }
+
+    #[test]
+    fn water_init_preserves_the_empty_exec_exit_and_only_that_exit() {
+        // s_and_saveexec_b64 in skip() sets SCC to 0 when EXEC is empty.
+        // The counter test is behind the inner skip, so the loop would
+        // jump back on SCC=0 forever without the outer skip at byte 12.
+        let p = skip(&[
+            0xBF88_0001, // s_cbranch_execz to latch
+            0xBF00_8080, // s_cmp_eq_i32 0, 0
+            0xBF84_FFFD, // s_cbranch_scc0 to inner skip
+        ], &[]);
+        assert_eq!(skips(&p), 2);
+        let has_outer = |form: &Program| form.blocks.iter().any(|b| {
+            b.insts.last().is_some_and(|i| i.machine.offset == 12 && i.name() == "s_cbranch_execz")
+        });
+        let baseline = without_skips(&p, true).expect("outer skip stripped");
+        assert!(!has_outer(&baseline));
+        for deep in [false, true] {
+            let kept = without_skips_except(&p, deep, Some(12));
+            assert!(has_outer(kept.as_ref().unwrap_or(&p)));
+        }
+        let other = without_skips_except(&p, true, Some(16)).expect("outer skip still stripped");
+        assert!(!has_outer(&other));
+        assert_eq!(skips(&other), 1);
     }
 
     #[test]

@@ -5148,6 +5148,10 @@ impl<'a> Lower<'a> {
             return Err("LDS the program does not allocate");
         }
         let a = self.vgprs(inst, addr.as_ref().ok_or("an LDS address")?, 1)?[0];
+        let water = super::water_init::active();
+        // A masked read drops its result, but still issues the load. Only
+        // those lanes get a safe address; never redirect writes or atomics.
+        let idle = guard.filter(|_| water.is_some() && name.starts_with("ds_read"));
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
         // (out-of-bounds console accesses read 0 and drop writes).
         let dword = |l: &mut Self, bytes: u32| -> V {
@@ -5156,6 +5160,12 @@ impl<'a> Lower<'a> {
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
             let index = l.s.m.bin(c, Bin::LShr, at, two);
+            let index = if let Some(live) = idle {
+                let zero = l.s.m.i32(0);
+                l.s.m.select(c, live, index, zero)
+            } else {
+                index
+            };
             let lds = l.s.lds();
             l.s.m.element(c, lds, index)
         };
@@ -5278,6 +5288,30 @@ impl<'a> Lower<'a> {
             } else {
                 return Err("an LDS write of bytes or halves");
             };
+            if water.is_some_and(|w| w.init(inst.machine.offset, name, &elements)) {
+                // The tile's corner may already be outside EXEC when the
+                // two depth sentinels are set. Exactly one group thread
+                // initializes them, with the original LDS fences in place.
+                let flat = if self.console_lanes {
+                    self.s.flags |= flags::WAVE_OPS;
+                    self.console_thread()
+                } else {
+                    let (e, ty) = (self.s.entry, self.s.t.i32);
+                    self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, ty, 96, &[])
+                };
+                let zero = self.s.m.i32(0);
+                let first = self.s.m.cmp(self.cur, pred::EQ, flat, zero);
+                let at = self.begin_guarded(Some(first));
+                let lds = self.s.lds();
+                for (index, value) in [(0, 0), (1, u32::MAX)] {
+                    let index = self.s.m.i32(index);
+                    let p = self.s.m.element(self.cur, lds, index);
+                    let value = self.s.m.i32(value);
+                    self.s.m.store(self.cur, p, value);
+                }
+                self.end_guarded(at, &[]);
+                return Ok(());
+            }
             let mut stores = Vec::new();
             for (e, (off, w)) in elements.into_iter().enumerate() {
                 let vals = self.vgprs(inst, data.get(e).ok_or("an LDS write")?, w as u8)?;

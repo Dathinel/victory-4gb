@@ -120,9 +120,20 @@ fn with_defrag(key: [u8; 32], enabled: bool) -> [u8; 32] {
     *hash.finalize().as_bytes()
 }
 
-/// A manifest can include any program, including the decal scan.
+fn with_water(key: [u8; 32], enabled: bool) -> [u8; 32] {
+    if !enabled {
+        return key;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&key);
+    hash.update(b"VICTORY_WATER_INIT=1");
+    *hash.finalize().as_bytes()
+}
+
+/// A manifest can include any program, including both optional repairs.
 pub(crate) fn translation() -> [u8; 32] {
-    with_defrag(build(), victory_shader::emit::defrag_scan_enabled())
+    let key = with_defrag(build(), victory_shader::emit::defrag_scan_enabled());
+    with_water(key, victory_shader::emit::water_init_enabled())
 }
 
 /// Puts the translation of `container` into the cache before any title asks
@@ -144,6 +155,7 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     match CACHE.get() {
         Some(cache) => {
             let key = with_defrag(build(), victory_shader::emit::defrag_scan_candidate(container));
+            let key = with_water(key, victory_shader::emit::water_init_candidate(container));
             cached(cache, &key, container, translate)
         }
         None => translate(container),
@@ -430,6 +442,19 @@ mod tests {
             assert_eq!(actual, Ok(expected));
         }
         assert_eq!(misses.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn water_init_cache_keys_are_independent_of_decal_and_other_settings() {
+        let base = [1; 32];
+        let decal = with_defrag(base, true);
+        let water = with_water(base, true);
+        let both = with_water(decal, true);
+        assert_eq!(with_water(base, false), base);
+        assert_eq!(with_water(decal, false), decal);
+        assert_ne!(water, with_water([2; 32], true));
+        let distinct = std::collections::HashSet::from([base, decal, water, both]);
+        assert_eq!(distinct.len(), 4);
     }
 
     // build() caches process settings. Repeat launches against one cache directory.

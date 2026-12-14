@@ -3553,13 +3553,10 @@ impl HostHeap {
         self.made.get(index).is_some_and(|key| key != 0)
     }
 
-    /// Whether host slot `index` shows `buffer`; `None` if it shows no
-    /// resource (diagnostics: a buffer view's slot must show the host copy
-    /// that is brought up to date for it).
-    #[cfg(feature = "diagnostics")]
-    pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
+    /// Whether host slot `index` still shows this exact host resource.
+    pub(crate) fn shows(&self, index: u32, resource: &ID3D12Resource) -> Option<bool> {
         let shown = self.kept_in(index)?;
-        Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
+        Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(resource))
     }
 
     /// What the queue of textures picked by index knows of title slot

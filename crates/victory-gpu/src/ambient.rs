@@ -397,17 +397,39 @@ void place(uint3 at : SV_DispatchThreadID) {
 #endif
 
 #ifdef GATHER
+#ifdef SHARE
+// Each 16 x 2 group covers a full tile of points. All lanes visit all
+// 64 x 36 cells, in order, sharing one pair of loads per cell. No tail,
+// no early return: every lane must reach both barriers in each iteration.
+#define TILE 32
+groupshared float4 shared_where[TILE];
+groupshared float3 shared_light[TILE];
+[RootSignature(RS)]
+[numthreads(16, 2, 1)]
+void gather(uint3 at : SV_DispatchThreadID, uint local : SV_GroupIndex) {
+#else
 [RootSignature(RS)]
 [numthreads(8, 2, 1)]
 void gather(uint3 at : SV_DispatchThreadID) {
+#endif
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(PX, PY)), size);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
+#ifdef SHARE
+    [loop] for (uint tile = 0; tile < CELLS; tile += TILE) {
+        shared_where[local] = cells[CELLS + 1 + tile + local];
+        shared_light[local] = cells[tile + local].rgb;
+        GroupMemoryBarrierWithGroupSync();
+        [loop] for (uint i = 0; i < TILE; i++) {
+        float4 c = shared_where[i];
+        float3 L = shared_light[i];
+#else
     for (uint i = 0; i < CELLS; i++) {
         float4 c = cells[CELLS + 1 + i];
         float3 L = cells[i].rgb;
+#endif
         float3 d = c.xyz - p;
         float dd = dot(d, d);
         float w = c.w / (dd + r2);
@@ -419,6 +441,10 @@ void gather(uint3 at : SV_DispatchThreadID) {
         green += w * L.g * dir;
         blue += w * L.b * dir;
     }
+#ifdef SHARE
+        GroupMemoryBarrierWithGroupSync();
+    }
+#endif
     whole = max(whole, 1e-6);
     light /= whole;
     toward /= whole;
@@ -597,6 +623,7 @@ struct Pass {
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
     gather: ID3D12PipelineState,
+    shared_gather: Option<ID3D12PipelineState>,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     /// Skin's fill (`VICTORY_SKIN_FILL`): its two programs and its views,
@@ -649,6 +676,13 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
+    // The first frame of an A/B run can have the original path selected.
+    let prepare_shared = crate::opt_in!("VICTORY_GATHER_SHARED");
+    #[cfg(feature = "diagnostics")]
+    let prepare_shared = prepare_shared || crate::ab::bit("VICTORY_GATHER_SHARED").is_some();
+    let shared_gather = prepare_shared
+        .then(|| pipeline("GATHER\n#define SHARE", s!("gather")))
+        .and_then(|made| made.inspect_err(|e| tracing::warn!(error = %e, "using the original ambient gather")).ok());
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -681,6 +715,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         mean,
         place,
         gather,
+        shared_gather,
         raise,
         air,
         fill,
@@ -802,7 +837,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
             Role::Resolve => {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    if crate::opt_in!("VICTORY_GATHER_SHARED") && let Some(shared) = &pass.shared_gather {
+                        run(shared, 10, 45, 1);
+                    } else {
+                        run(&pass.gather, 20, 45, 1);
+                    }
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 if let Some(second) = views.second && constant == 0.0 {
@@ -1108,10 +1147,20 @@ mod tests {
     /// The passes compile with the system's compiler and the host takes them.
     #[test]
     fn the_passes_build() {
+        // The fixed dispatch dimensions and unguarded final tile are
+        // valid only as long as these constants describe the same grid.
+        for exact in ["#define CX 64", "#define CY 36", "#define PX 160", "#define PY 90", "#define TILE 32"] {
+            assert!(SOURCE.lines().any(|l| l == exact), "{exact}");
+        }
+        crate::host::compile(&format!("#define GATHER\n#define SHARE\n{SOURCE}"), s!("gather"), s!("cs_5_1"))
+            .expect("the tiled gather");
         let Some(host) = host() else {
             return;
         };
-        make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        let made = make(&host.device, |bytes| host.uav_buffer(bytes)).expect("the passes");
+        if crate::opt_in!("VICTORY_GATHER_SHARED") {
+            assert!(made.shared_gather.is_some());
+        }
         // (Made only with its switch on, so compiled here by itself.)
         crate::host::compile(&format!("#define MARCH\n{SOURCE}"), s!("clear_march"), s!("cs_5_1")).expect("the march clamp");
     }

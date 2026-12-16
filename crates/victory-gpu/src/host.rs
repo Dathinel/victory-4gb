@@ -75,7 +75,42 @@ unsafe impl Sync for Host {}
 /// releases reach the host at once, from its own threads, while the host
 /// runs a submission: freeing there is a GPU page fault on the freed
 /// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+static RETIRED: Mutex<RetirementQueue<Retired>> = Mutex::new(RetirementQueue::new());
+
+struct RetirementQueue<T> {
+    ordered: std::collections::VecDeque<(u64, T)>,
+    overtaken: std::collections::BTreeMap<u64, Vec<T>>,
+}
+
+impl<T> RetirementQueue<T> {
+    const fn new() -> Self {
+        Self { ordered: std::collections::VecDeque::new(), overtaken: std::collections::BTreeMap::new() }
+    }
+
+    fn push(&mut self, at: u64, object: T, drain_ready: bool) {
+        if drain_ready && self.ordered.back().is_some_and(|(previous, _)| at < *previous) {
+            self.overtaken.entry(at).or_default().push(object);
+        } else {
+            self.ordered.push_back((at, object));
+        }
+    }
+
+    fn detach_ready(&mut self, cutoff: u64) -> Vec<T> {
+        let n = self.ordered.iter().take_while(|(at, _)| *at <= cutoff).count();
+        let mut ready: Vec<T> = self.ordered.drain(..n).map(|(_, object)| object).collect();
+        while self.overtaken.first_key_value().is_some_and(|(&at, _)| at <= cutoff) {
+            if let Some((_, mut objects)) = self.overtaken.pop_first() {
+                ready.append(&mut objects);
+            }
+        }
+        ready
+    }
+}
+
+fn drain_ready_retirement() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_RETIRE_READY_RESOURCES").is_some_and(|v| v == "1"))
+}
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -472,7 +507,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
     RETIRED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+        .push(started, Retired::Any(Box::new(object)), drain_ready_retirement());
 }
 
 /// [`retire`] for a resource.
@@ -485,7 +520,7 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
         return;
     }
     RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push(started, Retired::Resource(object), drain_ready_retirement());
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -502,20 +537,62 @@ fn bury_lag() -> u64 {
     })
 }
 
-/// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
-/// numbers come in order, but for threads that overtake each other: one of
-/// those is dropped a little later than it could be.
+/// Preserve each object's original cutoff and safety lag. A later enqueue
+/// may carry an older cutoff when retirement producers overtake one another.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
-        retired.drain(..n).collect()
-    };
+    let cutoff = finished.saturating_sub(bury_lag());
+    let done = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).detach_ready(cutoff);
     drop(done);
+}
+
+#[cfg(test)]
+mod retirement_tests {
+    use super::*;
+    #[test]
+    fn ready_retirement_is_not_blocked_by_a_newer_cutoff() {
+        for enabled in [false, true] {
+            let mut queue = RetirementQueue::new();
+            for (at, id) in [(7, "a"), (20, "later"), (8, "b"), (8, "c"), (21, "last")] {
+                queue.push(at, id, enabled);
+            }
+            let ready = queue.detach_ready(8);
+            assert_eq!(ready, if enabled { vec!["a", "b", "c"] } else { vec!["a"] });
+            assert!(queue.detach_ready(19).is_empty());
+            let ready = queue.detach_ready(20);
+            assert_eq!(ready, if enabled { vec!["later"] } else { vec!["later", "b", "c"] });
+            assert_eq!(queue.detach_ready(21), vec!["last"]);
+        }
+    }
+
+    #[test]
+    fn early_drains_keep_future_resources_owned_and_drop_each_once() {
+        use std::cell::Cell;
+        struct Token<'a>(&'a Cell<usize>);
+        impl Drop for Token<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+
+        let early = Cell::new(0);
+        let future = Cell::new(0);
+        let mut queue = RetirementQueue::new();
+        queue.push(30, Token(&future), true);
+        queue.push(12, Token(&early), true);
+        queue.push(30, Token(&future), true);
+
+        assert!(queue.detach_ready(11).is_empty());
+        let ready = queue.detach_ready(12);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(early.get(), 0);
+        drop(ready);
+        assert_eq!(early.get(), 1);
+        assert!(queue.detach_ready(29).is_empty());
+        assert_eq!(future.get(), 0);
+        drop(queue.detach_ready(30));
+        assert_eq!(future.get(), 2);
+        assert!(queue.detach_ready(u64::MAX).is_empty());
+    }
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and

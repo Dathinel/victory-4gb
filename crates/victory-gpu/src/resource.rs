@@ -112,6 +112,20 @@ impl ResourceDesc {
     }
 }
 
+/// Whether `format` is a BC1–BC7 block-compressed texture (world/material/ped
+/// textures; excludes uncompressed UI/HUD/loading/font/LUT surfaces).
+#[cfg(windows)]
+pub(crate) fn is_bc_format(format: u32) -> bool {
+    matches!(pc_format(format), 70..=84 | 94..=99)
+}
+
+/// Whether `format` is a BC4 or BC5 auxiliary material map (normal, roughness,
+/// AO, mask — never primary RGB albedo/UI).
+#[cfg(windows)]
+pub(crate) fn is_bc_aux_format(format: u32) -> bool {
+    matches!(pc_format(format), 79..=84)
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AllocationInfo {
@@ -1366,6 +1380,53 @@ static REPLACED: std::sync::Mutex<Vec<(u64, Made)>> = std::sync::Mutex::new(Vec:
 #[cfg(windows)]
 pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Whether the 3D world's render targets are allocated. Before the 3D world
+/// starts (title screen, menus, initial loading screens) this is `false`, so
+/// no texture (loading screen artwork included) is ever mip-capped.
+#[cfg(windows)]
+fn world_targets_active() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    // Every host texture's bytes less those of the copies the title fills
+    // (as in `targets_room_kept`).
+    let targets = HOST_TEXTURES[1].load(Relaxed).saturating_sub(KINDS[1].load(Relaxed));
+    // shortcut: 280 MiB is VIctory-LITE's measure (menus <= 250 MiB, world
+    // > 350 MiB, at its render scale); measure again if menus get capped.
+    targets >= (280 << 20)
+}
+
+/// Minimum mip level forced by `VICTORY_TEXTURE_MAX_DIM` /
+/// `VICTORY_TEXTURE_MAX_DIM_AUX` for BC-compressed streamed 3D world textures
+/// only (after VIctory-LITE e66dcc254). Strictly skips:
+/// - everything before 3D world render targets exist (menus & loading screens),
+/// - non-BC formats (HUD, fonts, uncompressed UI/menus/loading screens),
+/// - non-power-of-two dimensions (loading screens, menu artwork, UI banners),
+/// - short mip chains (< 4 mips, typical of UI/menu/splash cards).
+#[cfg(windows)]
+fn capped_world_mip(desc: &ResourceDesc) -> u32 {
+    let cap = match (
+        crate::texture::max_dim(),
+        if is_bc_aux_format(desc.format) { crate::texture::max_dim_aux() } else { None },
+    ) {
+        (Some(a), Some(b)) => a.min(b),
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return 0,
+    };
+    if !world_targets_active()
+        || !is_bc_format(desc.format)
+        || desc.mip_levels < 4
+        || !desc.width.is_power_of_two()
+        || !desc.height.is_power_of_two()
+    {
+        return 0;
+    }
+    crate::texture::capped_first_mip(
+        desc.width.min(u64::from(u32::MAX)) as u32,
+        desc.height,
+        usize::from(desc.mip_levels),
+        cap,
+    ) as u32
+}
+
 /// A view of the placed texture `this` that starts at level `first` is made
 /// or brought up to date: a host copy without that level is replaced by one
 /// with it (made and filled at the next use; the slots that show the old
@@ -1380,6 +1441,8 @@ pub(crate) fn want_level(this: This, first: u32) {
     if r.desc.dimension == BUFFER || !r.host.placed.load(Relaxed) {
         return;
     }
+    // A view of a larger level than the cap's does not grow the copy back.
+    let first = first.max(capped_world_mip(&r.desc));
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     let Some((host, _)) = made.as_ref() else {
         r.host.wanted.fetch_min(first, Relaxed);
@@ -1716,7 +1779,14 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // The tile path numbers levels as the title does; a texture
             // whose host copy leaves out levels stays on the plain path.
             && drop_levels(&r.desc) == 0;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        // The cap holds without held-only levels too (levels on demand): a capped
+        // texture is made plain from the cap's level, as one with dropped levels.
+        let cap_mip = if shape_fits && r.host.placed.load(Relaxed) && alias_of(this).is_none() {
+            capped_world_mip(&r.desc)
+        } else {
+            0
+        };
+        if shape_fits && cap_mip == 0 && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -1742,11 +1812,18 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // The levels views show ([`held_only`]), those of the slots shaders
         // pick by index among them.
         let mut base = drop_levels(&r.desc);
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
-            let wanted = r.host.wanted.load(Relaxed);
-            let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
-            let first = wanted.min(viewed);
-            if first != u32::MAX {
+        if cap_mip > 0 || (shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none()) {
+            let seen = if held_only() {
+                let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
+                r.host.wanted.load(Relaxed).min(viewed)
+            } else {
+                u32::MAX
+            };
+            let first = match seen {
+                u32::MAX => cap_mip,
+                f => f.max(cap_mip),
+            };
+            if first > 0 {
                 base = base_level(&r.desc, first);
             }
         }

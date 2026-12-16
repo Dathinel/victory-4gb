@@ -159,5 +159,21 @@ if (-not $KeepEarly) {
     $cache = if ($set.VICTORY_CACHE_DIR) { $set.VICTORY_CACHE_DIR } elseif ($env:VICTORY_CACHE_DIR) { $env:VICTORY_CACHE_DIR } else { Join-Path $env:LOCALAPPDATA 'victory\cache' }
     Remove-Item (Join-Path $cache 'pipelines\early-pipelines.txt') -ErrorAction SilentlyContinue
 }
-$set.GetEnumerator() | ForEach-Object { Set-Item "env:$($_.Key)" $_.Value }
-& $Victory run $Exe --console series-s --execute
+# The child inherits this profile. Restore the caller's environment so that the
+# next launch in the same shell starts with its own settings.
+$previous = @{}
+try {
+    foreach ($name in $set.Keys) {
+        $previous[$name] = [Environment]::GetEnvironmentVariable($name)
+        Set-Item "env:$name" $set[$name]
+    }
+    & $Victory run $Exe --console series-s --execute
+} finally {
+    foreach ($name in $previous.Keys) {
+        if ($null -eq $previous[$name]) {
+            Remove-Item "env:$name" -ErrorAction SilentlyContinue
+        } else {
+            Set-Item "env:$name" $previous[$name]
+        }
+    }
+}

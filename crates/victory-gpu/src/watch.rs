@@ -97,11 +97,90 @@ fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
+// Dense seen-page indexing adapted from MahanYTT/VIctory-MA
+// 1ddccca3342e2286163c78533b826880873b7f4d. This cache belongs to one
+// descriptor heap, not to the shared write journal. Keep the order of
+// writes(), the seen lock and parts_written() unchanged.
+enum SeenPages {
+    Sparse(BTreeMap<usize, u64>),
+    Dense { base: usize, epochs: Box<[Option<u64>]> },
+}
+
+impl SeenPages {
+    // At most 64 KiB of CPU-side stamps per tracked heap on x64.
+    const LIMIT: usize = 4096;
+
+    fn new(start: usize, end: usize, dense: bool) -> Self {
+        let base = start / PAGE;
+        let n = end.div_ceil(PAGE).saturating_sub(base);
+        if dense && start < end && n <= Self::LIMIT {
+            let mut epochs = Vec::new();
+            if epochs.try_reserve_exact(n).is_ok() {
+                epochs.resize(n, None);
+                return Self::Dense { base, epochs: epochs.into_boxed_slice() };
+            }
+        }
+        Self::Sparse(BTreeMap::new())
+    }
+
+    /// Preserve partial pages and the previous epoch used by parts_written.
+    /// The dense path keeps the input allocation and the journal's order.
+    fn changed(
+        &mut self,
+        mut pages: Vec<(usize, u64)>,
+        owner: std::ops::Range<usize>,
+        take: std::ops::Range<usize>,
+    ) -> Vec<(usize, u64)> {
+        let needed = |page: usize, last: Option<u64>, write: u64| {
+            last.is_none_or(|v| v < write)
+                && (page * PAGE).max(take.start) < ((page + 1) * PAGE).min(take.end)
+        };
+        let full = |page: usize| {
+            (page * PAGE).max(owner.start) >= take.start
+                && ((page + 1) * PAGE).min(owner.end) <= take.end
+        };
+        match self {
+            Self::Sparse(seen) => {
+                let mut new = Vec::new();
+                for (page, write) in pages {
+                    let last = seen.get(&page).copied();
+                    if !needed(page, last, write) {
+                        continue;
+                    }
+                    if full(page) {
+                        seen.insert(page, write);
+                    }
+                    new.push((page, last.unwrap_or(0)));
+                }
+                new
+            }
+            Self::Dense { base, epochs } => {
+                pages.retain_mut(|(page, write)| {
+                    // Every page intersecting the clipped take is in epochs.
+                    let Some(slot) = page.checked_sub(*base).and_then(|i| epochs.get_mut(i)) else {
+                        return false;
+                    };
+                    let last = *slot;
+                    if !needed(*page, last, *write) {
+                        return false;
+                    }
+                    if full(*page) {
+                        *slot = Some(*write);
+                    }
+                    *write = last.unwrap_or(0);
+                    true
+                });
+                pages
+            }
+        }
+    }
+}
+
 /// A title-memory range whose changed pages another subsystem needs to read.
 pub(crate) struct Tracked {
     start: usize,
     end: usize,
-    seen: Mutex<BTreeMap<usize, u64>>,
+    seen: Mutex<SeenPages>,
 }
 
 /// Tracks a runtime GPU-memory range, including physical-page views when
@@ -114,7 +193,11 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     Some(Tracked {
         start,
         end,
-        seen: Mutex::default(),
+        seen: Mutex::new(SeenPages::new(
+            start,
+            end,
+            std::env::var_os("VICTORY_HEAP_SEEN").is_some_and(|v| v == "1"),
+        )),
     })
 }
 
@@ -899,20 +982,7 @@ impl Tracked {
             return Vec::new();
         };
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        let mut new: Vec<(usize, u64)> = Vec::new();
-        for (page, write) in pages {
-            let last = seen.get(&page).copied();
-            if last.is_some_and(|last| last >= write) || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
-                continue;
-            }
-            // Keep partial pages dirty: the caller has not taken the rest.
-            if (page * PAGE).max(self.start) >= from
-                && ((page + 1) * PAGE).min(self.end) <= to
-            {
-                seen.insert(page, write);
-            }
-            new.push((page, last.unwrap_or(0)));
-        }
+        let new = seen.changed(pages, self.start..self.end, from..to);
         // Of a page taken before, the parts written since, where they are
         // known (`VICTORY_TAKE_PARTS=0`: the page).
         let parts = if crate::toggled!("VICTORY_TAKE_PARTS") { parts_written(&new) } else { vec![WHOLE; new.len()] };
@@ -934,6 +1004,61 @@ impl Tracked {
             }
         }
         ranges
+    }
+}
+
+#[cfg(test)]
+mod tracked_seen_tests {
+    use super::*;
+
+    #[test]
+    fn dense_stamps_are_bounded_and_cover_both_edges() {
+        let len = SeenPages::LIMIT * PAGE;
+        assert!(matches!(SeenPages::new(0, len, true), SeenPages::Dense { .. }));
+        assert!(matches!(SeenPages::new(1, len + 1, true), SeenPages::Sparse(_)));
+        assert!(matches!(SeenPages::new(1, PAGE, false), SeenPages::Sparse(_)));
+        assert!(matches!(SeenPages::new(1, 1, true), SeenPages::Sparse(_)));
+        let mut seen = SeenPages::new(PAGE - 1, PAGE + 1, true);
+        let range = PAGE - 1..PAGE + 1;
+        // A present epoch of zero remains distinct from an absent entry.
+        let first = vec![(0, 0), (1, u64::MAX)];
+        assert_eq!(seen.changed(first.clone(), range.clone(), range.clone()), [(0, 0), (1, 0)]);
+        assert!(seen.changed(first, range.clone(), range).is_empty());
+    }
+
+    #[test]
+    fn repeated_partial_takes_only_retire_full_owned_pages() {
+        let owner = PAGE + 5..4 * PAGE - 5;
+        for dense in [false, true] {
+            let mut seen = SeenPages::new(owner.start, owner.end, dense);
+            let pages = vec![(1, 7), (2, 9), (3, 11)];
+            let part = owner.start + 1..owner.end - 1;
+            assert_eq!(seen.changed(pages.clone(), owner.clone(), part.clone()), [(1, 0), (2, 0), (3, 0)]);
+            assert_eq!(seen.changed(pages.clone(), owner.clone(), part), [(1, 0), (3, 0)]);
+            assert_eq!(seen.changed(pages, owner.clone(), owner.clone()), [(1, 0), (3, 0)]);
+            assert_eq!(
+                seen.changed(vec![(1, 8), (2, 3), (3, 11), (3, 12)], owner.clone(), owner.clone()),
+                [(1, 7), (3, 11)],
+            );
+        }
+    }
+
+    #[test]
+    fn dense_and_sparse_tracks_agree_over_clipped_subranges() {
+        let owner = 17 * PAGE + 11..30 * PAGE - 13;
+        let mut dense = SeenPages::new(owner.start, owner.end, true);
+        let mut sparse = SeenPages::new(owner.start, owner.end, false);
+        for round in 0..160usize {
+            let from = owner.start + (round * 97_973) % (owner.len() - 1);
+            let to = (from + (round % 6) * PAGE + 17).min(owner.end);
+            let changes: Vec<_> = (from / PAGE..to.div_ceil(PAGE))
+                .map(|page| (page, ((round + page) / 7) as u64))
+                .collect();
+            assert_eq!(
+                dense.changed(changes.clone(), owner.clone(), from..to),
+                sparse.changed(changes, owner.clone(), from..to)
+            );
+        }
     }
 }
 

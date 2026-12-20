@@ -50,7 +50,7 @@ impl SigElement {
         }
     }
 
-    fn sig_comp(&self) -> u32 {
+    pub(super) fn sig_comp(&self) -> u32 {
         match self.comp {
             1 | 5 => 1, // bool and u32
             4 => 2,
@@ -420,6 +420,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mesh_flat_rows_require_an_unambiguous_per_vertex_declaration() {
+        use crate::native::HwStage;
+        let integer = SigElement {
+            name: "TEXCOORD".into(),
+            index: 0,
+            kind: 0,
+            comp: 5,
+            interp: 1,
+            row: Some(9),
+            col: 0,
+            cols: 3,
+            usage: 7,
+            half: false,
+        };
+        let float = SigElement {
+            index: 1,
+            col: 3,
+            cols: 1,
+            comp: 9,
+            usage: 1,
+            ..integer.clone()
+        };
+        let smooth = SigElement { row: Some(4), interp: 2, ..float.clone() };
+        let make = |stage, outputs: &[SigElement]| psv(&Psv {
+            stage,
+            flag: false,
+            inputs: &[],
+            outputs,
+            prims: std::slice::from_ref(&float),
+            mesh: None,
+            geometry: None,
+            bindings: &[],
+            threads: [0; 3],
+            wave_size: None,
+        });
+        let restore = |bytes: &[u8]| {
+            let mut values = [integer.clone(), float.clone(), smooth.clone()];
+            values[1].interp = 2;
+            super::super::output_interpolation(bytes, &mut values, HwStage::Ms)?;
+            Ok::<_, crate::ShaderError>(values.map(|e| e.interp))
+        };
+        let pair = [float.clone(), integer.clone()];
+        let valid = make(13, &pair);
+        assert_eq!(restore(&valid).unwrap(), [1, 1, 2]);
+        assert!(restore(&valid[..12]).is_err());
+        let linear = SigElement { interp: 2, ..float.clone() };
+        let other = SigElement { comp: 4, ..float.clone() };
+        for bytes in [
+            make(1, &pair),
+            make(13, std::slice::from_ref(&integer)),
+            make(13, std::slice::from_ref(&float)),
+            make(13, &[integer.clone(), linear]),
+            make(13, &[integer.clone(), other]),
+            make(13, &[integer.clone(), float.clone(), float.clone()]),
+        ] {
+            assert_eq!(restore(&bytes).unwrap(), [1, 2, 2]);
+        }
+    }
+
+    #[test]
     fn packed_vertex_outputs_preserve_name_order_and_declared_interpolation() {
         let integer = SigElement {
             name: "TEXCOORD".into(),
@@ -467,10 +527,11 @@ mod tests {
             wave_size: None,
         });
         recovered[1].interp = 2;
-        super::super::vertex_output_interpolation(&psv, &mut recovered).unwrap();
+        let stage = crate::native::HwStage::Vs;
+        super::super::output_interpolation(&psv, &mut recovered, stage).unwrap();
         assert_eq!(recovered.iter().map(|e| e.interp).collect::<Vec<_>>(), [1, 1, 2]);
-        assert!(super::super::vertex_output_interpolation(&psv[..psv.len() - 1], &mut recovered)
-            .is_err());
+        let short = &psv[..psv.len() - 1];
+        assert!(super::super::output_interpolation(short, &mut recovered, stage).is_err());
     }
 
     #[test]

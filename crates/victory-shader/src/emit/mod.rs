@@ -963,10 +963,16 @@ fn emit_program(
         };
     }
     // (DexNom/VIctory 5f4c3df4.)
-    if native.stage == HwStage::Vs
+    static MESH_ROWS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mesh_rows = native.stage == HwStage::Ms
+        && *MESH_ROWS.get_or_init(|| {
+            std::env::var_os("VICTORY_MESH_FLAT_ROWS").is_some_and(|v| v == "1")
+        })
+        && outputs.iter().any(|e| e.kind == 0 && matches!(e.comp, 4 | 5));
+    if (native.stage == HwStage::Vs || mesh_rows)
         && let Some(psv) = c.part(FourCC::PSV0)
     {
-        vertex_output_interpolation(psv.data, &mut outputs)?;
+        output_interpolation(psv.data, &mut outputs, native.stage)?;
     }
     // With a conservative depth output (SV_DepthLessEqual, GreaterEqual) DXIL
     // wants the position centroid (or per sample), as DXC declares it then.
@@ -1037,15 +1043,16 @@ fn emit_program(
     Ok((shader, wave_size))
 }
 
-/// The title's vertex output interpolation lives in PSV0. A float packed
+/// The title's per-vertex output interpolation lives in PSV0. A float packed
 /// beside an integer can be explicitly constant, as can a float on its own.
 /// OSG1 supplies the physical rows and columns used to match both tables.
-fn vertex_output_interpolation(
+fn output_interpolation(
     mut data: &[u8],
     outputs: &mut [container::SigElement],
+    stage: HwStage,
 ) -> Result<(), ShaderError> {
     const TRUNCATED: ShaderError =
-        ShaderError::Malformed("truncated vertex pipeline validation data");
+        ShaderError::Malformed("truncated output pipeline validation data");
     fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8], ShaderError> {
         let (head, tail) = data.split_at_checked(len).ok_or(TRUNCATED)?;
         *data = tail;
@@ -1058,7 +1065,10 @@ fn vertex_output_interpolation(
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
     // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    if info.len() < 36
+        || !matches!((stage, info[24]), (HwStage::Vs, 1) | (HwStage::Ms, 13))
+        || info[29] == 0
+    {
         return Ok(());
     }
     let resources = size(&mut data)?;
@@ -1076,7 +1086,12 @@ fn vertex_output_interpolation(
     }
     let count = usize::from(info[28]) + usize::from(info[29]);
     let elements = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
-    for record in elements.chunks_exact(stride).skip(usize::from(info[28])) {
+    let records = elements.chunks_exact(stride).skip(usize::from(info[28]));
+    if stage == HwStage::Ms {
+        restore_flat_mesh_rows(outputs, records);
+        return Ok(());
+    }
+    for record in records {
         let packed = record[10];
         if packed & 0x40 == 0 {
             continue;
@@ -1096,6 +1111,47 @@ fn vertex_output_interpolation(
         }
     }
     Ok(())
+}
+
+/// Only restore a mixed integer/float row when the original PSV0 explicitly
+/// declares every packed element constant. Primitive outputs have their own
+/// table and must never supply a match for a per-vertex value.
+fn restore_flat_mesh_rows<'a>(
+    outputs: &mut [container::SigElement],
+    records: impl Iterator<Item = &'a [u8]> + Clone,
+) {
+    for i in 0..outputs.len() {
+        let integer = &outputs[i];
+        let Some(row) = integer.row else { continue };
+        if integer.kind != 0 || !matches!(integer.comp, 4 | 5) {
+            continue;
+        }
+        let in_row = |e: &&container::SigElement| e.row == Some(row);
+        let mut group = outputs.iter().filter(in_row);
+        if !group.clone().any(|e| e.comp == 9) {
+            continue;
+        }
+        let flat = group.all(|e| {
+            if e.kind != 0 || e.half {
+                return false;
+            }
+            let mut matches = records.clone().filter(|r| {
+                let first = u32::from(r[9]);
+                (first..first + u32::from(r[8])).contains(&row)
+                    && r[10] & 0x40 != 0
+                    && (r[10] >> 4) & 3 == e.col
+                    && r[10] & 15 == e.cols
+            });
+            matches.next().is_some_and(|r| {
+                r[11] == e.kind && u32::from(r[12]) == e.sig_comp() && r[13] == 1
+            }) && matches.next().is_none()
+        });
+        if flat {
+            for e in outputs.iter_mut().filter(|e| e.row == Some(row)) {
+                e.interp = 1;
+            }
+        }
+    }
 }
 
 /// The rows of an `ISG1`/`OSG1` part.

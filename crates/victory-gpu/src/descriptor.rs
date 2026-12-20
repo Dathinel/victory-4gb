@@ -378,6 +378,7 @@ pub(crate) fn sync_heaps() {
     }
     let started = std::time::Instant::now();
     let skip_tail = crate::opt_in!("VICTORY_HEAP_SKIP_TAIL");
+    let reuse = crate::opt_in!("VICTORY_HEAP_SCRATCH");
     let mut skipped = 0u64;
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
@@ -438,8 +439,7 @@ pub(crate) fn sync_heaps() {
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(SYNC_PAGES).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
-            let mut page_bytes: Vec<u8> = Vec::new();
-            let mut changed: Vec<u32> = Vec::new();
+            let mut scratch = if reuse { HEAP_SCRATCH.take() } else { HeapScratch::default() };
             for &(from, to) in parts.chunks(SYNC_PAGES).nth(n).unwrap_or_default() {
                 // Keep the write-watch take, page groups and draw-table path
                 // intact. A mixed page still gets the original full read,
@@ -451,8 +451,8 @@ pub(crate) fn sync_heaps() {
                 // The page's records are read through the kernel, into a
                 // copy: a page the title unmaps meanwhile fails the read
                 // where 2,048 reads in place would fault.
-                page_bytes.resize(to - from, 0);
-                if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                let (page_bytes, changed) = scratch.page(to - from, reuse);
+                if !crate::host::read_into(from as *const u8, page_bytes) {
                     continue;
                 }
                 out.pages += 1;
@@ -468,11 +468,10 @@ pub(crate) fn sync_heaps() {
                 out.looked += count;
                 // Only the records that are not the ones last seen
                 // there (`host::Copied::changes`).
-                changed.clear();
                 // SAFETY: the parts are ranges of the heap apart from one
                 // another, and only records that lie whole in one are its.
-                unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
-                for &index in &changed {
+                unsafe { copied.changes(first as u32, &records[..(count * step) as usize], changed) };
+                for &index in changed.iter() {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
                         records
@@ -514,6 +513,9 @@ pub(crate) fn sync_heaps() {
                         2
                     }] += 1;
                 }
+            }
+            if reuse {
+                scratch.recycle();
             }
             *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
         });
@@ -565,6 +567,41 @@ pub(crate) fn sync_heaps() {
 /// another, a sampler; waited and no draw came.
 #[cfg(windows)]
 static SYNCED_KINDS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+// Take ownership, as in watch::with_guarded_writes. Nested work on the
+// same thread must not share storage with a page still being decoded.
+#[cfg(windows)]
+thread_local! {
+    static HEAP_SCRATCH: std::cell::Cell<HeapScratch> = const {
+        std::cell::Cell::new(HeapScratch { bytes: Vec::new(), changed: Vec::new() })
+    };
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct HeapScratch {
+    bytes: Vec<u8>,
+    changed: Vec<u32>,
+}
+
+#[cfg(windows)]
+impl HeapScratch {
+    fn page(&mut self, len: usize, reuse: bool) -> (&mut [u8], &mut Vec<u32>) {
+        if !reuse || self.bytes.len() < len {
+            self.bytes.resize(len, 0);
+        }
+        self.changed.clear();
+        // Only a successful full read exposes bytes, never a previous tail.
+        (&mut self.bytes[..len], &mut self.changed)
+    }
+
+    fn recycle(mut self) {
+        self.changed.clear();
+        if self.bytes.capacity() <= 2 * crate::watch::PAGE && self.changed.capacity() <= crate::watch::PAGE / 16 {
+            HEAP_SCRATCH.set(self);
+        }
+    }
+}
 
 /// What a thread found on its pages of a heap, for [`sync_heaps`].
 #[cfg(windows)]
@@ -1735,6 +1772,29 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[cfg(windows)]
+    #[test]
+    fn dathi_heap_scratch_keeps_nested_pages_separate_and_caps_storage() {
+        let mut outer = HEAP_SCRATCH.take();
+        outer.page(4096, true).0.fill(27);
+        outer.changed.push(7);
+        let mut nested = HEAP_SCRATCH.take();
+        nested.page(128, true).0.fill(3);
+        nested.recycle();
+        assert_eq!(outer.changed, [7]);
+        assert_eq!(outer.page(17, true).0, [27; 17]);
+        assert!(outer.changed.is_empty());
+        outer.changed.push(11);
+        let data = outer.bytes.as_ptr();
+        outer.recycle();
+        let mut again = HEAP_SCRATCH.take();
+        assert!(again.changed.is_empty());
+        assert_eq!(again.page(4096, true).0.as_ptr(), data);
+        let _ = again.page(2 * crate::watch::PAGE + 1, true);
+        again.recycle();
+        assert_eq!(HEAP_SCRATCH.take().bytes.capacity(), 0);
+    }
 
     #[cfg(windows)]
     #[test]

@@ -2548,6 +2548,13 @@ struct Deferred {
 }
 
 impl Deferred {
+    fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        if self.refreshed.insert(key) {
+            self.copies.push(Step::Refresh(shadow.clone(), address, len));
+        }
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -3436,6 +3443,47 @@ impl RefreshPlan {
         self.by_copy.clear();
         self.ranges.clear();
         REFRESH_PLAN.set(self);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dathi20_direct_refresh_stops_at_title_writes_and_freezes_the_first_gpu_range() {
+    use std::sync::Arc;
+    let Some(device) = host() else { return };
+    let mut data = [0u8; 8192];
+    let a = data.as_mut_ptr() as usize;
+    let b = a + 4096;
+    let one = Arc::new(crate::shadow::land_tests::copy_of(a, 4096).unwrap());
+    let two = Arc::new(crate::shadow::land_tests::copy_of(b, 4096).unwrap());
+    let list = device.new_list().unwrap();
+    let next = device.new_list().unwrap();
+    assert!(list.refresh_indirect(&one, (a + 4090) as u64, 32, 23));
+    assert!(!list.refresh_indirect(&one, (a + 4090) as u64, 32, 23));
+    list.defer_refresh(&one, a + 100, 8);
+    list.defer_gpu_write(&one, a + 100, 8);
+    list.defer_refresh(&one, a, 16);
+    list.defer_gpu_write(&two, b, 8);
+    list.defer_refresh(&two, b + 40, 4);
+    list.defer_copy(b as *mut u8, a as *const u8, 16);
+    next.defer_gpu_write(&two, b + 40, 4);
+    list.close();
+    next.close();
+    let runs = [&list, &next];
+    let bounds = |spans: Vec<RefreshSpan>| {
+        let mut pairs: Vec<_> = spans.into_iter().map(|(_, lo, hi)| (lo, hi)).collect();
+        pairs.sort_unstable();
+        pairs
+    };
+    for taken in [false, true] {
+        let old = bounds(Batch::gathered_writes(&runs, |_, _| taken));
+        let new = bounds(Batch::direct_writes(&runs, |_, _| taken));
+        let mut expected = vec![(a + 100, b)];
+        if taken {
+            expected.push((b + 40, b + 44));
+        }
+        assert_eq!(old, expected);
+        assert_eq!(new, expected);
     }
 }
 
@@ -7573,13 +7621,22 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.deferred().refresh(shadow, address, len);
+    }
+
+    /// Register the argument range and check the batch marker under one
+    /// lock. A title write clears the ranges, a list reset clears both.
+    pub(crate) fn refresh_indirect(
+        &self,
+        shadow: &std::sync::Arc<crate::shadow::Shadow>,
+        address: u64,
+        len: u64,
+        marker: usize,
+    ) -> bool {
+        let len = len.min(shadow.left(address));
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
-        }
+        deferred.refresh(shadow, address as usize, len as usize);
+        deferred.textures.insert(marker)
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -8422,8 +8479,7 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
             }
             Touch::Part => part += 1,
             #[cfg(test)]
-            Touch::Title => {}
-            Touch::Nothing => {}
+            Touch::Title | Touch::Nothing => {}
         }
     }
     spans.retain(|s| s.1 < s.2);
@@ -8439,6 +8495,7 @@ enum Touch {
     /// The production iterator stops at a title write before emitting a step.
     #[cfg(test)]
     Title,
+    #[cfg(test)]
     Nothing,
     /// Another part of the submission begins.
     Part,
@@ -8465,7 +8522,9 @@ fn written_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize
             }
             #[cfg(test)]
             Touch::Title => break,
-            Touch::Nothing | Touch::Part => {}
+            #[cfg(test)]
+            Touch::Nothing => {}
+            Touch::Part => {}
         }
     }
     spans.into_iter().filter(|(_, s)| s.2).map(|(copy, (from, to, _))| (copy, from, to)).collect()
@@ -8745,30 +8804,77 @@ impl Batch {
         SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// Both planners stop at the same title write. A copy already taken
+    /// by the card does not change the title bytes the CPU will read.
+    fn before_title_write(
+        runs: &[&HostList],
+        taken: impl Fn(&HostList, usize) -> bool,
+        mut visit: impl FnMut(&Step),
+    ) {
+        for list in runs {
+            for (i, step) in list.deferred().copies.iter().enumerate() {
+                match step {
+                    Step::Copy(..) if taken(list, i) => {}
+                    Step::Copy(..) | Step::Run(_) | Step::Placed(_) => return,
+                    Step::Refresh(..) | Step::GpuWrite(..) => visit(step),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Accumulate ranges in one pass, with no per-step vector. The steps
+    /// keep the shadows alive. Only clone an owner for a range that will
+    /// be handed off to the workers, at its first subsequent GPU write.
+    fn direct_writes(runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) -> Vec<RefreshSpan> {
+        let mut spans: ByCopy<(usize, usize, Option<std::sync::Arc<crate::shadow::Shadow>>)> = ByCopy::default();
+        Self::before_title_write(runs, taken, |step| match step {
+            Step::Refresh(shadow, at, len) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let end = *at + *len;
+                let (from, to, owner) = spans.entry(key).or_insert((*at, end, None));
+                if owner.is_none() {
+                    *from = (*from).min(*at);
+                    *to = (*to).max(end);
+                }
+            }
+            Step::GpuWrite(shadow, ..) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                if let Some((_, _, owner)) = spans.get_mut(&key) {
+                    owner.get_or_insert_with(|| shadow.clone());
+                }
+            }
+            _ => {}
+        });
+        spans.into_values().filter_map(|(from, to, owner)| Some((owner?, from, to))).collect()
+    }
+
+    fn gathered_writes(runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) -> Vec<RefreshSpan> {
+        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
+        let mut touches = Vec::new();
+        Self::before_title_write(runs, taken, |step| match step {
+            Step::Refresh(shadow, at, len) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                copies.entry(key).or_insert_with(|| shadow.clone());
+                touches.push(Touch::Refresh(key, *at, *at + *len));
+            }
+            Step::GpuWrite(shadow, ..) => touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+            _ => {}
+        });
+        written_spans(touches.into_iter())
+            .into_iter()
+            .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
+            .collect()
+    }
+
     /// Before the steps of `runs` ([`ahead_of_writes`]); copies and fills
     /// that `taken` names are not done on the CPU.
     fn refresh_ahead(&mut self, runs: &[&HostList], taken: impl Fn(&HostList, usize) -> bool) {
-        let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-        let mut touches = Vec::new();
-        'steps: for list in runs {
-            for (i, step) in list.deferred().copies.iter().enumerate() {
-                touches.push(match step {
-                    Step::Refresh(shadow, at, len) => {
-                        let key = std::sync::Arc::as_ptr(shadow) as usize;
-                        copies.entry(key).or_insert_with(|| shadow.clone());
-                        Touch::Refresh(key, *at, *at + *len)
-                    }
-                    Step::GpuWrite(shadow, ..) => Touch::Write(std::sync::Arc::as_ptr(shadow) as usize),
-                    Step::Copy(..) if taken(list, i) => Touch::Nothing,
-                    Step::Copy(..) | Step::Run(_) | Step::Placed(_) => break 'steps,
-                    _ => Touch::Nothing,
-                });
-            }
-        }
-        let due: Vec<_> = written_spans(touches.into_iter())
-            .into_iter()
-            .filter_map(|(key, from, to)| Some((copies.get(&key)?.clone(), from, to)))
-            .collect();
+        let due = if crate::opt_in!("VICTORY_DIRECT_REFRESH") {
+            Self::direct_writes(runs, taken)
+        } else {
+            Self::gathered_writes(runs, taken)
+        };
         for (shadow, from, to) in &due {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));
         }

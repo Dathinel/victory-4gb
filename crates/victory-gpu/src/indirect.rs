@@ -308,9 +308,13 @@ fn rest() -> u32 {
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    make_variant(device, source, "")
+}
+
+fn make_variant(device: &ID3D12Device, source: &str, defines: &str) -> windows::core::Result<Clamp> {
     let batched = source == batch::SOURCE;
     let root = root_signature(device, batched)?;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!("#define WIDEST {}u\n#define REST {}\n{defines}{source}", widest(amd(device)), rest());
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -619,12 +623,43 @@ fn record_clamp_as(
     true
 }
 
+/// Select once, before recording any passes. Captures and barrier
+/// experiments use the same reference shader as the replayer.
+fn make_batch(device: &ID3D12Device) -> windows::core::Result<Clamp> {
+    let xyz = std::env::var_os("VICTORY_CLAMP_XYZ").is_some_and(|v| v == "1");
+    let empty_groups = std::env::var_os("VICTORY_CLAMP_EMPTY_GROUPS").is_some_and(|v| v == "1");
+    #[cfg(feature = "diagnostics")]
+    let ordered = crate::copystat::barrier_test() == 0;
+    #[cfg(not(feature = "diagnostics"))]
+    let ordered = true;
+    if (xyz || empty_groups)
+        && ordered
+        && std::env::var_os("VICTORY_RECORD").is_none_or(|v| v.is_empty())
+    {
+        let mut defines = String::new();
+        if xyz {
+            defines.push_str("#define CLAMP_XYZ 1\n");
+        }
+        if empty_groups {
+            defines.push_str("#define CLAMP_EMPTY_GROUPS 1\n");
+        }
+        match make_variant(device, batch::SOURCE, &defines) {
+            Ok(pass) => {
+                tracing::info!(xyz, empty_groups, "indirect batch variant enabled");
+                return Ok(pass);
+            }
+            Err(e) => tracing::warn!(error = %e, xyz, empty_groups, "using reference indirect batch shader"),
+        }
+    }
+    make_from(device, batch::SOURCE)
+}
+
 /// The batched clamp's pipeline ([`batch`]).
 fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_batch(&h.device));
             match made {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -3189,6 +3224,92 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         assert_eq!(t.place(7, 1024, 1), None, "full");
         assert_eq!(t.place(7, 1024 + 16 * 5, 0), Some(4096 + 5 * u64::from(SLOT)));
         assert_eq!((memory[0], memory[TABLE as usize / 4]), (JOBS, 0xffff_ffff));
+    }
+
+    /// Compare the actual GPU output, including all five budget counters.
+    /// Compile each candidate directly so fallback cannot pass this check.
+    #[test]
+    fn dathi20_indirect_groups_and_xyz_match_reference() {
+        let Some(warp) = WarpHarness::new() else {
+            assert!(!crate::switch::on("VICTORY_D3D12_WARP"), "requested WARP device unavailable");
+            return;
+        };
+        compare_batch_variants(warp);
+    }
+
+    #[test]
+    #[ignore = "requires exclusive access to a physical D3D12 adapter"]
+    fn dathi20_compare_indirect_on_card() {
+        let gpu = WarpHarness::on(false).expect("hardware adapter required");
+        // SAFETY: the LUID is from this test's live device.
+        let desc = unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(gpu.device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1())
+                .unwrap()
+        };
+        let name = desc.Description.split(|&c| c == 0).next().unwrap();
+        eprintln!("indirect variants on {}", String::from_utf16_lossy(name));
+        compare_batch_variants(gpu);
+    }
+
+    fn compare_batch_variants(mut warp: WarpHarness) {
+        let variants = [
+            "",
+            "#define CLAMP_XYZ 1\n",
+            "#define CLAMP_EMPTY_GROUPS 1\n",
+            "#define CLAMP_XYZ 1\n#define CLAMP_EMPTY_GROUPS 1\n",
+        ].map(|defines| make_variant(&warp.device, batch::SOURCE, defines)
+            .unwrap_or_else(|e| panic!("batch variant {defines:?} failed: {e}")));
+        let bytes = u64::from(batch::JOBS * batch::SLOT);
+        let (_src, data, src_gpu) = warp.shared_buffer(bytes);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (back, back_ptr, _) = warp.shared_buffer(bytes);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let dst = warp.default_uav(bytes);
+        for (n, edge) in [
+            (0, [0, 0, 0]), (1, [0, 65_535, 8]), (2, [1024, 1024, 1]),
+            (3, [1025, 1024, 0]), (63, [65535, 1, 16]), (64, [65535, 1, 17]),
+            (65, [u32::MAX, u32::MAX, 0]), (127, [256, 128, 32]),
+            (128, [256, 128, 33]), (129, [32, 1, 0]), (192, [1, 1, 1]),
+            (193, [0, 0, 0]), (255, [65536, 65536, 1]), (256, [1, 65535, 65535]),
+        ] {
+            let mut reference = None;
+            for (which, pass) in variants.iter().enumerate() {
+                // SAFETY: no work in flight, mapped allocations above.
+                unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
+                batch::record(pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON),
+                    budget_gpu, [src_gpu; batch::SOURCES], table_gpu);
+                // SAFETY: this table remains mapped and live until the fence.
+                let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 3, 4]) };
+                for i in 0..n {
+                    let offset = if i == 0 { bytes - 12 } else { u64::from((i - 1) * batch::SLOT) };
+                    let args = if i == 0 { edge } else { [i % 7 + 1, 1, 1] };
+                    // SAFETY: these three aligned words end at or before the end of the buffer.
+                    unsafe { data.add(offset as usize).cast::<[u32; 3]>().write_volatile(args) };
+                    let kind = if i % 2 == 0 { 2 } else { 10 };
+                    assert_eq!(table.place(1 + u64::from(i % 4), offset, kind), Some(u64::from(i * batch::SLOT)));
+                }
+                // SAFETY: the pass leaves dst readable as indirect arguments.
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    warp.list.CopyBufferRegion(&back, 0, &dst, 0, bytes);
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                }
+                warp.submit_and_wait();
+                // SAFETY: completed pass, only the defined words of each live record.
+                let read = |p: *mut u8, i: u32| unsafe { p.cast::<u32>().add(i as usize).read_volatile() };
+                let mut result: Vec<_> = (0..5).map(|j| read(budget_ptr, j)).collect();
+                for i in 0..n {
+                    result.extend((0..3).map(|j| read(back_ptr, i * (batch::SLOT / 4) + j)));
+                }
+                if let Some(expected) = &reference {
+                    assert_eq!(&result, expected, "jobs {n}, variant {which}");
+                } else {
+                    reference = Some(result);
+                }
+            }
+        }
     }
 
     /// A batch clamps records exactly as the clamp of one execution does, of

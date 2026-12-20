@@ -4850,12 +4850,20 @@ impl State {
         list: &HostList,
         args: &std::sync::Arc<crate::shadow::Shadow>,
         arguments: u64,
+        len: u64,
         kind: u32,
+        fast: bool,
     ) -> Option<(ID3D12Resource, u64)> {
         const BATCH_USE: usize = usize::MAX - 0x78;
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
-        if list.first_use(BATCH_USE) {
+        let first = if fast {
+            list.refresh_indirect(args, arguments, len, BATCH_USE)
+        } else {
+            args.refresh(list, arguments, len);
+            list.first_use(BATCH_USE)
+        };
+        if first {
             self.batch = None;
         }
         // A draw after dispatches waits for them.
@@ -4974,9 +4982,9 @@ impl State {
             return false;
         }
         // One record without a count: clamped in a batch (`batches`).
+        let fast = crate::opt_in!("VICTORY_INDIRECT_RECORDING");
         let batch = if batches() > 0 && max == 1 && count.is_none() {
-            args.refresh(list, arguments, len);
-            self.batched(list, &args, arguments, kind)
+            self.batched(list, &args, arguments, len, kind, fast)
         } else {
             None
         };
@@ -4989,7 +4997,10 @@ impl State {
         // or may write the arguments.
         const WINDOW_USE: usize = usize::MAX - 0x77;
         let offset = args.offset(arguments);
-        let windowed = windows()
+        // A successful batch just discarded the window. Defer its marker
+        // and shader scan until an execution actually needs that fallback.
+        let windowed = (!fast || batch.is_none())
+            && windows()
             && kind != DISPATCH
             && max == 1
             && count.is_none()

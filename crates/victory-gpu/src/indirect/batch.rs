@@ -54,9 +54,35 @@ uint load(uint source, uint at) {
     if (source == 2) return src2.Load(at);
     return src3.Load(at);
 }
+#ifdef CLAMP_XYZ
+// Dathi 694059c. A dispatch can be the last 12 bytes of the buffer.
+uint3 load_xyz(uint source, uint at) {
+    if (source == 0) return src0.Load3(at);
+    if (source == 1) return src1.Load3(at);
+    if (source == 2) return src2.Load3(at);
+    return src3.Load3(at);
+}
+
+// b is already clamped to 16 bits. Each partial product fits a uint.
+// The subtraction is used only if the shifted high part fits GROUPS.
+bool exceeds_groups(uint a, uint b) {
+    uint high = (a >> 16) * b;
+    uint low = (a & 65535u) * b;
+    return high > (GROUPS >> 16) || low > GROUPS - (high << 16);
+}
+#endif
 [numthreads(64, 1, 1)]
+#ifdef CLAMP_EMPTY_GROUPS
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 group_id : SV_GroupID) {
+#else
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+#endif
     uint count = jobs.Load(0);
+#ifdef CLAMP_EMPTY_GROUPS
+    // The table is complete before submission. The entire group makes
+    // the same decision. A partial group still reaches both barriers.
+    if (group_id.x * 64u >= count) return;
+#endif
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
@@ -73,8 +99,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         job = jobs.Load4(16 + id.x * 16);
         kind = (job.x >> 4) & 15;
         words = min((job.x >> 8) & 15, 5);
-        for (uint w = 0; w < words; w++) {
-            record[w] = load(job.x & 3, job.y + w * 4);
+#ifdef CLAMP_XYZ
+        if (words == 3u) {
+            uint3 xyz = load_xyz(job.x & 3u, job.y);
+            record[0] = xyz.x;
+            record[1] = xyz.y;
+            record[2] = xyz.z;
+        } else
+#endif
+        {
+            for (uint w = 0; w < words; w++) {
+                record[w] = load(job.x & 3, job.y + w * 4);
+            }
         }
         if (kind <= 1) {
             if (record[0] >= 1u << 23) {
@@ -86,7 +122,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         } else if (kind == 2) {
             uint3 g = uint3(record[0], record[1], record[2]);
             g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+#ifdef CLAMP_XYZ
+            // Keep the xy limit even when z is zero. On wide adapters
+            // an overflowing xy already fails the first comparison.
+            uint xy = g.x * g.y;
+            bool over_xy = WIDEST <= 65535u ? xy > GROUPS : exceeds_groups(g.x, g.y);
+            if (over_xy || exceeds_groups(xy, g.z)) {
+#else
             if ((g.y != 0 && g.x > GROUPS / g.y) || (g.z != 0 && g.x * g.y > GROUPS / g.z)) {
+#endif
                 g = uint3(0, 0, 0);
             }
             cost = g.x * g.y * g.z * 64u;
@@ -189,6 +233,82 @@ pub(crate) fn job(source: u32, kind: u32, times: u32) -> u32 {
     source | (kind << 4) | (words(kind).unwrap_or(0) << 8) | (times << 16)
 }
 
+type Record = (u32, u32, u32); // source, byte offset, argument kind
+
+#[derive(Clone, Copy, Default)]
+struct Charge {
+    slot: u32,
+    times: u32,
+}
+
+enum JobIndex {
+    Original {
+        times: Vec<u32>,
+        known: std::collections::HashMap<Record, u32>,
+    },
+    // A one-record pass needs no allocation. Only the most recent slot of
+    // each record can still accept charges. The earlier slots stay on GPU.
+    Compact {
+        count: u32,
+        first: Option<(Record, Charge)>,
+        rest: std::collections::HashMap<Record, Charge, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    },
+}
+
+impl Default for JobIndex {
+    fn default() -> Self {
+        if crate::opt_in!("VICTORY_INDIRECT_JOBS") {
+            Self::Compact { count: 0, first: None, rest: Default::default() }
+        } else {
+            Self::Original { times: Vec::new(), known: Default::default() }
+        }
+    }
+}
+
+impl JobIndex {
+    /// A charge of one opens a new job. Even a full table may still have
+    /// room for another execution of an existing, unsaturated job.
+    fn charge(&mut self, key: Record) -> Option<Charge> {
+        match self {
+            Self::Original { times, known } => {
+                if let Some(&slot) = known.get(&key)
+                    && times[slot as usize] < TIMES
+                {
+                    times[slot as usize] += 1;
+                    return Some(Charge { slot, times: times[slot as usize] });
+                }
+                let slot = times.len() as u32;
+                if slot == JOBS {
+                    return None;
+                }
+                times.push(1);
+                known.insert(key, slot);
+                Some(Charge { slot, times: 1 })
+            }
+            Self::Compact { count, first, rest } => {
+                let (head, value) = first.get_or_insert((key, Charge::default()));
+                let charge = if *head == key {
+                    value
+                } else if *count == JOBS {
+                    rest.get_mut(&key)?
+                } else {
+                    rest.entry(key).or_default()
+                };
+                if charge.times == 0 || charge.times == TIMES {
+                    if *count == JOBS {
+                        return None;
+                    }
+                    *charge = Charge { slot: *count, times: 1 };
+                    *count += 1;
+                } else {
+                    charge.times += 1;
+                }
+                Some(*charge)
+            }
+        }
+    }
+}
+
 /// The jobs of a pass as the CPU fills them ([`SOURCE`]), and where it
 /// keeps which record is where.
 #[derive(Default)]
@@ -200,10 +320,7 @@ pub(crate) struct Table {
     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
     /// 0: none).
     sources: [u64; SOURCES],
-    /// How many executions each job is charged for so far.
-    times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    index: JobIndex,
 }
 
 impl Table {
@@ -227,23 +344,14 @@ impl Table {
         let source = self.sources.iter().position(|&s| s == id)? as u32;
         let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
         offset.checked_add(words(kind)? * 4)?;
-        let key = (source, offset, kind);
+        let Charge { slot: i, times } = self.index.charge((source, offset, kind))?;
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
-        if let Some(&i) = self.known.get(&key)
-            && self.times[i as usize] < TIMES
-        {
-            self.times[i as usize] += 1;
+        if times > 1 {
             // SAFETY: the job's own word of the table ([`Table::new`]).
-            unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
+            unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, times)) };
             return Some(place(i));
         }
-        let i = self.times.len() as u32;
-        if i == JOBS {
-            return None;
-        }
-        self.times.push(1);
-        self.known.insert(key, i);
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
             let to = table.add(4 + 4 * i as usize);

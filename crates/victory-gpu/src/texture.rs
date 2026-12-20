@@ -1369,11 +1369,25 @@ impl Staging {
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
         let alone = self.once.load(std::sync::atomic::Ordering::Relaxed);
-        if alone && !exact && last.hash.is_some() {
+        // Missing pages read as zero, but a mip is usable only when all
+        // its pages are mapped. The first complete read can therefore have
+        // the *same* digest and a different set of usable levels.
+        let repair = last.partial.is_some()
+            && self.on_demand
+            && self.first == 0
+            && size as u64 == self.layout.size
+            && self.layout.desc.dimension == victory_formats::texture::Dimension::Tex2d
+            && self.layout.slices == 1
+            && crate::opt_in!("VICTORY_STREAM_REPAIR")
+            && !through_copy();
+        if alone && !exact && last.hash.is_some() && !repair {
             return 0;
         }
-        if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+        let watched = |guarded, since| {
+            waited(1, || crate::watch::unwritten_since(start, start + size, guarded, since))
+        };
+        if !alone && let Some((now, unwritten)) = watched(false, last.asked) {
+            if !exact && unwritten {
                 return 0;
             }
             last.asked = now;
@@ -1402,10 +1416,9 @@ impl Staging {
         let mut blind = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
-            && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
+            && let Some((now, unwritten)) = watched(true, last.asked)
         {
             const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
@@ -1509,11 +1522,23 @@ impl Staging {
         let hash = digest(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        if last.hash == Some(hash) {
+        let changed = last.hash != Some(hash);
+        // Only retire the marker on a complete, guarded read. An unlocked
+        // read can race a remap. A zero-only partial read updated the digest
+        // without filling the staging data, even if the mask is unchanged.
+        let rebuild = repair && !changed && (last.zero
+            || self.held_levels(self.judgement()) != self.detiled.load(std::sync::atomic::Ordering::Relaxed));
+        if repair {
+            last.partial = None;
+            last.zero = false;
+        }
+        if !changed && !rebuild {
             return size;
         }
         last.hash = Some(hash);
-        found_blind(last);
+        if changed {
+            found_blind(last);
+        }
         self.detile(tiled);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
@@ -1986,7 +2011,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         return Some(s.clone());
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
-    let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
+    let Some(layout) = crate::resource::texture_layout(&desc).and_then(|t| t.into_first_plane())
     else {
         once!(
             ?desc,
@@ -2202,6 +2227,86 @@ mod title_memory_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dathi20_complete_mip_with_unchanged_digest_is_repaired_only_once() {
+        use crate::{object, resource};
+        use std::sync::{Arc, atomic::Ordering::Relaxed};
+        use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+        use windows::core::Interface;
+        use windows_sys::Win32::System::Memory::*;
+
+        let Some(_) = crate::host::host() else { return };
+        // Exercise the on-demand staging logic even on WARP adapters that
+        // cannot reserve a tiled texture. Use an ordinary upload, then take
+        // sole ownership of it before setting its on-demand flag.
+        let words = [3u32, 0, 0, 0, 512, 0, 512, (5 << 16) | 1, 28, 1, 0, 0, 0, 0];
+        // SAFETY: plain 56-byte title resource description.
+        let desc: resource::ResourceDesc = unsafe { std::mem::transmute(words) };
+        if resource::drop_levels(&desc) != 0 || super::through_copy() {
+            return;
+        }
+        let size = resource::texture_layout(&desc).unwrap().planes[0].layout.size as usize;
+        assert!(size > 4096 && size.is_multiple_of(4096));
+        // SAFETY: private allocation for the exclusive lifetime of the texture.
+        let bytes = unsafe {
+            VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        }.cast::<u8>();
+        assert!(!bytes.is_null());
+        let mut image = std::ptr::null();
+        assert_eq!(
+            resource::create_at_address(
+                std::ptr::null(), bytes as u64, &desc, 0, std::ptr::null(),
+                std::ptr::from_ref(&ID3D12Resource::IID).cast(), &mut image,
+            ),
+            object::S_OK
+        );
+        let copy = resource::host_copy(image).unwrap();
+        let mut upload = super::staging(image, &copy, 0).unwrap();
+        super::unstage(image);
+        let s = Arc::get_mut(&mut upload).unwrap();
+        s.on_demand = true;
+        assert_eq!((s.first, s.read), (0, size));
+        let end = bytes.wrapping_add(size - 4096).cast();
+        let enabled = crate::opt_in!("VICTORY_STREAM_REPAIR");
+        for fill in [0u8, 77] {
+            s.forget();
+            s.detiled.store(0, Relaxed);
+            // SAFETY: the allocation is complete at loop entry. Remove just
+            // the final page of mip 0. No GPU command reads this allocation.
+            unsafe {
+                bytes.write(fill);
+                assert_ne!(VirtualFree(end, 4096, MEM_DECOMMIT), 0);
+            }
+            s.exact.store(true, Relaxed);
+            assert_eq!(s.refresh_timed(), size);
+            let hash = {
+                let last = s.last.lock().unwrap();
+                assert!(last.partial.is_some());
+                assert_eq!(last.zero, fill == 0);
+                last.hash.unwrap()
+            };
+            assert_eq!(s.detiled.load(Relaxed) & 1, 0);
+            // SAFETY: recommit just that page. Windows supplies zeros, so
+            // even the full hash cannot distinguish the two reads.
+            assert_eq!(unsafe { VirtualAlloc(end, 4096, MEM_COMMIT, PAGE_READWRITE) }, end);
+            for first in [true, false] {
+                s.dirty.store(false, Relaxed);
+                s.exact.store(true, Relaxed);
+                assert_eq!(s.refresh_timed(), size);
+                let last = s.last.lock().unwrap();
+                assert_eq!(last.hash, Some(hash));
+                assert_eq!(last.partial.is_none(), enabled);
+                assert_eq!(s.detiled.load(Relaxed) & 1, u32::from(enabled));
+                assert_eq!(s.dirty.load(Relaxed), enabled && first);
+            }
+        }
+        drop(upload);
+        drop(copy);
+        assert_eq!(object::slot::<extern "system" fn(object::This) -> u32>(image, 0x10)(image), 0);
+        // SAFETY: the texture and its staging buffer have been released.
+        assert_ne!(unsafe { VirtualFree(bytes.cast(), 0, MEM_RELEASE) }, 0);
     }
 
     #[test]

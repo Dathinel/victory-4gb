@@ -721,12 +721,63 @@ pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)
 /// kernel just reported. `None` if the memory is not write-watched (nor,
 /// with `guarded`, view memory, which is then guarded).
 pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Vec<(usize, u64)>)> {
+    query_writes(start, end, guarded, |range| range.map(|(&p, &w)| (p, w)).collect())
+}
+
+/// A texture refresh needs just the stamp and whether every write was
+/// already observed. Even the first lookup must query and arm the watch.
+pub(crate) fn unwritten_since(start: usize, end: usize, guarded: bool, since: u64) -> Option<(u64, bool)> {
+    if !crate::opt_in!("VICTORY_WATCH_DIRECT") {
+        return writes(start, end, guarded)
+            .map(|(now, pages)| (now, since != 0 && pages.iter().all(|&(_, w)| w <= since)));
+    }
+    query_writes(start, end, guarded, |mut range| {
+        since != 0 && range.all(|(_, &w)| w <= since)
+    })
+}
+
+/// Shadow copies need the actual page stamps after the journal is unlocked.
+/// Take the vector out of TLS before asking or copying, so a nested refresh
+/// gets its own list. As in Vodka b86717595, bound retained scratch per thread.
+pub(crate) fn with_guarded_writes<R>(
+    start: usize,
+    end: usize,
+    consume: impl FnOnce(u64, &[(usize, u64)]) -> R,
+) -> Option<R> {
+    if !crate::opt_in!("VICTORY_WATCH_SCRATCH") {
+        return writes(start, end, true).map(|(now, pages)| consume(now, &pages));
+    }
+    thread_local! {
+        static PAGES: std::cell::Cell<Vec<(usize, u64)>> = const { std::cell::Cell::new(Vec::new()) };
+    }
+    let mut pages = PAGES.take();
+    let answer = query_writes(start, end, true, |range| {
+        pages.extend(range.map(|(&p, &w)| (p, w)));
+    });
+    let result = answer.map(|(now, ())| consume(now, &pages));
+    if pages.capacity() <= (256 << 10) / size_of::<(usize, u64)>() {
+        pages.clear();
+        PAGES.set(pages);
+    }
+    result
+}
+
+/// Resolve a single watch query. Only the projection of the journal's
+/// page range runs under its lock. No memory copies or guard calls there.
+fn query_writes<R>(
+    start: usize,
+    end: usize,
+    guarded: bool,
+    select: impl FnOnce(std::collections::btree_map::Range<'_, usize, u64>) -> R,
+) -> Option<(u64, R)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal| select(j.written.range(first..last));
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| covered_ahead(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
+    {
+        let j = journal();
+        if covered_ahead(&j.ahead, first, last) {
+            return Some((j.ahead_asked, of(&j)));
+        }
     }
     // Read-only since an asking noted it: the bits first, then the journal.
     if guarded && published(start, end) {
@@ -741,8 +792,11 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     // Asked, and the answer noted, with the range held: nothing else asks
     // about any of it in between.
     let _range = Asking::hold(first, last);
-    if let Some(known) = ahead(&journal()) {
-        return Some(known);
+    {
+        let j = journal();
+        if covered_ahead(&j.ahead, first, last) {
+            return Some((j.ahead_asked, of(&j)));
+        }
     }
     let mut guards_asked = false;
     // (View memory read-only by our hand: the kernel would refuse. With
@@ -3356,6 +3410,39 @@ mod tests {
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
     };
     const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+    #[test]
+    fn dathi20_watch_answers_survive_nested_queries_and_observe_later_writes() {
+        // SAFETY: a dedicated write-watched allocation, released below.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        let end = p + 2 * PAGE;
+        let (before, clean) = unwritten_since(p, end, false, 0).unwrap();
+        assert!(!clean);
+        assert!(unwritten_since(p, end, false, before).unwrap().1);
+        // SAFETY: both locations belong to this allocation.
+        unsafe { ((p + 8) as *mut u8).write_volatile(17) };
+        let (first, clean) = unwritten_since(p, end, false, before).unwrap();
+        assert!(!clean);
+        let current = with_guarded_writes(p, end, |_, outer| {
+            let saved = outer.to_vec();
+            assert!(outer.contains(&(p / PAGE, first)));
+            // SAFETY: the second page is still committed.
+            unsafe { ((p + PAGE + 8) as *mut u8).write_volatile(23) };
+            let inner = with_guarded_writes(p + PAGE, end, |now, pages| {
+                assert_eq!(pages, [(p / PAGE + 1, now)]);
+                now
+            }).unwrap();
+            assert_eq!(outer, saved);
+            inner
+        }).unwrap();
+        assert!(!unwritten_since(p, end, false, first).unwrap().1);
+        assert!(unwritten_since(p, end, false, current).unwrap().1);
+        // SAFETY: no further users of this allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
 
     #[test]
     fn written_pages_are_reported_to_every_asker() {

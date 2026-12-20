@@ -146,10 +146,93 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// Only CPU layout metadata can be shared. Staging, residency, alignment
+/// overrides and the title's backing memory remain specific to each use.
+pub(crate) enum TextureLayout {
+    Owned(texture::Texture),
+    #[cfg(windows)]
+    Cached(std::rc::Rc<texture::Texture>),
+}
+
+impl std::ops::Deref for TextureLayout {
+    type Target = texture::Texture;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(t) => t,
+            #[cfg(windows)]
+            Self::Cached(t) => t,
+        }
+    }
+}
+
+#[cfg(windows)]
+impl TextureLayout {
+    /// Staging outlives this lookup and can cross threads. Move the private
+    /// mip vector when possible, and never pass a thread-local Rc to it.
+    pub(crate) fn into_first_plane(self) -> Option<texture::Layout> {
+        match self {
+            Self::Owned(t) => Some(t.planes.into_iter().next()?.layout),
+            Self::Cached(t) => Some(t.planes.first()?.layout.clone()),
+        }
+    }
+}
+
+/// Per recording thread, at most 64 pairs of immutable layouts. Keep both
+/// ways when two common descriptions map to the same set.
+/// Inspired by PengVIn and Vodka a389ba2b7, with no cross-thread lock.
+#[cfg(windows)]
+fn cached_layout(key: texture::TextureDesc) -> Option<TextureLayout> {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    type Entry = (texture::TextureDesc, Rc<texture::Texture>);
+    const SETS: usize = 64;
+    thread_local! {
+        static LAYOUTS: RefCell<Vec<[Option<Entry>; 2]>> =
+            RefCell::new(vec![[None, None]; SETS]);
+    }
+
+    // Only the set selection is lossy. Compare all fields, including
+    // dimension, sample count and swizzle, before sharing a layout.
+    let mix = key.width
+        ^ key.height.rotate_left(12)
+        ^ key.format.rotate_left(24)
+        ^ key.swizzle.0.rotate_left(19)
+        ^ key.mips.rotate_left(6)
+        ^ key.depth_or_array.rotate_left(15);
+    let index = (mix.wrapping_mul(0x9e37_79b9) >> (u32::BITS - SETS.ilog2())) as usize;
+    LAYOUTS.with(|cache| {
+        {
+            let mut layouts = cache.borrow_mut();
+            let pair = &mut layouts[index];
+            for pos in 0..pair.len() {
+                if let Some((stored, layout)) = &pair[pos]
+                    && *stored == key
+                {
+                    let hit = Rc::clone(layout);
+                    if pos != 0 {
+                        pair.swap(0, pos);
+                    }
+                    return Some(TextureLayout::Cached(hit));
+                }
+            }
+        }
+        // A failed construction must neither evict a valid entry nor hide
+        // the caller's normal unsupported-format fallback.
+        let layout = Rc::new(texture::Texture::new(&key).ok()?);
+        let mut layouts = cache.borrow_mut();
+        let pair = &mut layouts[index];
+        pair[1] = pair[0].take();
+        pair[0] = Some((key, Rc::clone(&layout)));
+        Some(TextureLayout::Cached(layout))
+    })
+}
+
 /// A texture's layout in console memory, as the console's layout library
 /// gives it (`victory-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
-pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<TextureLayout> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -170,7 +253,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    let key = TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -179,8 +262,12 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         format: desc.format,
         samples: desc.sample_count.max(1),
         swizzle,
-    })
-    .ok()
+    };
+    #[cfg(windows)]
+    if crate::opt_in!("VICTORY_LAYOUT_CACHE") {
+        return cached_layout(key);
+    }
+    texture::Texture::new(&key).ok().map(TextureLayout::Owned)
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -2087,10 +2174,11 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
                 on_demand[1] += bytes;
                 continue;
             }
-            let Some(layout) = texture_layout(&desc).map(|t| t.planes[0].layout.clone()) else {
+            let Some(texture) = texture_layout(&desc) else {
                 c[6] += 1;
                 continue;
             };
+            let layout = &texture.planes[0].layout;
             if layout.size == 0 || crate::texture::committed(memory as *const u8, layout.size as usize) {
                 continue;
             }
@@ -3892,6 +3980,28 @@ mod tests {
             create(device, 0, &desc, u32::MAX, null, &RESOURCE_IIDS[0], &mut r),
             0
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn dathi20_layout_collisions_compare_the_entire_key_and_preserve_live_owners() {
+        use victory_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+        let key = TextureDesc {
+            dimension: Dimension::Tex2d, width: 256, height: 256, depth_or_array: 1,
+            mips: 1, format: 28, samples: 1, swizzle: Swizzle::SW_4KB_S,
+        };
+        let first = cached_layout(key).unwrap();
+        // Sample count isn't in the set index. Incompatible or invalid
+        // descriptions must never return the previously cached object.
+        for samples in [2, 4, 8, 0, 1, 2, 1] {
+            let desc = TextureDesc { samples, ..key };
+            assert_eq!(cached_layout(desc).as_deref(), Texture::new(&desc).ok().as_ref());
+        }
+        assert_eq!(*first, Texture::new(&key).unwrap());
+        let second = cached_layout(key).unwrap();
+        let third = cached_layout(key).unwrap();
+        assert!(std::ptr::eq(&*second, &*third));
+        assert_eq!(second.into_first_plane().unwrap(), first.planes[0].layout);
     }
 
     #[test]

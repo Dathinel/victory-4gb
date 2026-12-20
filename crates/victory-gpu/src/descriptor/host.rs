@@ -5203,6 +5203,37 @@ impl Copied<'_> {
 /// Most of a changed page is as it was: it is looked at sixteen records at a
 /// time.
 fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
+    if crate::opt_in!("VICTORY_HEAP_FIXED") {
+        match step {
+            32 => return changed_fixed::<32>(last, records, first, out),
+            16 => return changed_fixed::<16>(last, records, first, out),
+            _ => {}
+        }
+    }
+    changed_variable(last, records, step, first, out);
+}
+
+// As in Vodka 0089284e, specialize exact comparisons of the common descriptor
+// widths. Use byte arrays so even a page that starts off-stride is legal.
+// Leave any final incomplete record alone, just like chunks_exact below.
+fn changed_fixed<const STEP: usize>(last: &mut [u8], records: &[u8], first: u32, out: &mut Vec<u32>) {
+    const GROUP: usize = 16;
+    let (last, _) = last.as_chunks_mut::<STEP>();
+    let (records, _) = records.as_chunks::<STEP>();
+    for (block, (old, new)) in last.chunks_mut(GROUP).zip(records.chunks(GROUP)).enumerate() {
+        if old == new {
+            continue;
+        }
+        for (i, (before, after)) in old.iter_mut().zip(new).enumerate() {
+            if before != after {
+                *before = *after;
+                out.push(first + (block * GROUP + i) as u32);
+            }
+        }
+    }
+}
+
+fn changed_variable(last: &mut [u8], records: &[u8], step: usize, first: u32, out: &mut Vec<u32>) {
     const AT_A_TIME: usize = 16;
     let block = AT_A_TIME * step;
     for (b, (old, new)) in last.chunks_mut(block).zip(records.chunks(block)).enumerate() {
@@ -5220,7 +5251,35 @@ fn changed_records(last: &mut [u8], records: &[u8], step: usize, first: u32, out
 
 #[cfg(test)]
 mod changed_records_tests {
-    use super::changed_records;
+    use super::{changed_fixed, changed_records, changed_variable};
+
+    #[test]
+    fn dathi_heap_fixed_matches_every_byte_and_slot_in_order() {
+        fn check<const N: usize>() {
+            for count in (0..=33).chain([127, 2048]) {
+                for stride in [1, 11, 53] {
+                    // Misaligned views, untouched guards and a differing short tail.
+                    let end = 3 + count * N + N - 1;
+                    let mut reference = vec![0xa5; end + 7];
+                    let mut actual = reference.clone();
+                    let mut source = vec![0xa5; end - 2];
+                    for i in (0..count).step_by(stride) {
+                        source[1 + i * N + (i * 7 + count) % N] ^= 1;
+                    }
+                    source[end - 3] ^= 0xff;
+                    let mut expected_slots = vec![12];
+                    let mut slots = expected_slots.clone();
+                    for _ in 0..2 {
+                        changed_variable(&mut reference[3..end], &source[1..], N, 101, &mut expected_slots);
+                        changed_fixed::<N>(&mut actual[3..end], &source[1..], 101, &mut slots);
+                        assert_eq!((actual.as_slice(), &slots), (reference.as_slice(), &expected_slots));
+                    }
+                }
+            }
+        }
+        check::<16>();
+        check::<32>();
+    }
 
     #[test]
     fn changed_records_are_those_that_differ_one_by_one() {

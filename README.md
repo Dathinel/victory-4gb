@@ -1,21 +1,34 @@
 # VIctory 4 GB
 
-**Dathi Build v17 · Monitor v19** are available on [codex/fps20-4gb](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb).
-
-**14 December 2026** · RTX 3050 Laptop · Windows x64 · Direct3D 12 · Rust · [Source releases](https://github.com/Dathinel/victory-4gb/releases) · [Credits](#credits-and-license)
+**20 December 2026** · RTX 3050 Laptop 4 GB · Windows x64 · Direct3D 12 · Rust · [Source releases](https://github.com/Dathinel/victory-4gb/releases) · [Credits](#credits-and-license)
 
 VIctory runs an Xbox Series title on Windows using files you supply. This fork measures what fits on a 4 GB laptop GPU and publishes the code, settings and frame times behind each result. You need your own game files. This independent project has no affiliation with the developer or publisher.
 
-**The target is 20 sustained FPS at the same graphics settings.** The new `dathi` profile averaged **10.92 FPS on the route** and **16.02 FPS with the boat stationary** on a 4 GB RTX 3050 Laptop. Only **86 of 4,042 stationary frames** finished in 50 ms or less. The profile still falls short of the target.
+> [!WARNING]
+> **[20 December preview](https://github.com/Dathinel/victory-4gb/releases/tag/4gb-2026-12-20-preview) (experimental, 24.4% slower on the route with all nine options enabled).** The options are off by default. Water color improved in one comparison, but some textures were missing or distorted. **0 of 270 measured intervals reached 20 FPS.** Keep [Dathi v17 and Monitor v19](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb) as the previous reference.
 
-**En español** · La opción `dathi` conserva la calidad media. La última medición dio **10,92 FPS en movimiento** y **16,02 FPS con la lancha quieta**. Todavía hay pausas y algunos materiales aparecen tarde. [El panel local](https://github.com/Dathinel/victory-4gb/blob/codex/fps20-4gb/tools/monitor/README.md) permite revisar ambas escenas, comparar registros y guardar las mediciones del momento.
+**En español** · La [versión del 20 de diciembre](https://github.com/Dathinel/victory-4gb/tree/codex/dathi-4gb-dec20) es experimental. Con las nueve opciones activadas el recorrido bajó de **12,44 a 9,41 FPS**. La reparación de texturas por separado recuperó el color del agua al inicio en una prueba. Persisten defectos en la piel y la ropa. La meta de 20 FPS estables sigue pendiente.
+
+## Results on 20 December
+
+| Test | Configuration | Route | Stationary boat |
+| --- | --- | ---: | ---: |
+| Two runs each, reversed order | RC01 B control | **12.44 FPS** | **16.28 FPS** |
+| Same comparison | Preview with all nine options | 9.41 FPS | 15.99 FPS |
+| One run each, same preview executable | All nine options off | **11.55 FPS** | 16.31 FPS |
+| Same executable | Only `VICTORY_STREAM_REPAIR=1` | 11.11 FPS | **16.38 FPS** |
+
+Each figure uses total frames divided by elapsed seconds. Six performance runs used the same Dathi settings, 1280 × 720 output and 640 × 360 internal resolution. Four separate diagnostic runs were reserved for visual checks. The fastest interval averaged 17.07 FPS. The boat and the moving route have different workloads.
+
+[Method, settings and visual findings](https://github.com/Dathinel/victory-4gb/blob/4gb-2026-12-20-preview/docs/dathi-4gb-2026-12-20.md) · [All 270 intervals in JSON](https://github.com/Dathinel/victory-4gb/blob/4gb-2026-12-20-preview/docs/dathi-4gb-2026-12-20.json) · [Monitor guide](https://github.com/Dathinel/victory-4gb/blob/codex/fps20-4gb/tools/monitor/README.md)
 
 ## Pick the right branch
 
-You are reading **`main`**. For this branch use [Running main](#running-main). The Dathi profile and monitoring commands below require the separate `codex/fps20-4gb` checkout.
+You are reading **`main`**. Use [Running main](#running-main) for this branch. The v17 commands below target `codex/fps20-4gb`. The [experimental checkout and exact options](https://github.com/Dathinel/victory-4gb/blob/4gb-2026-12-20-preview/docs/dathi-4gb-2026-12-20.md#reproduce-the-comparisons) are separate.
 
 | Branch | Purpose |
 | --- | --- |
+| [`codex/dathi-4gb-dec20`](https://github.com/Dathinel/victory-4gb/tree/codex/dathi-4gb-dec20) | Experimental RC01 and 20 December GPU changes, synthetic tests and measured results. |
 | [`codex/fps20-4gb`](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb) | Dathi launcher profile, water and decal fixes, window title, performance monitor and timing experiments. The name refers to the performance target. |
 | [`codex/watch-ranges-4gb`](https://github.com/Dathinel/victory-4gb/tree/codex/watch-ranges-4gb) | Measured 4 GB build used in the December comparison below. |
 | [`coolfox-4gb`](https://github.com/Dathinel/victory-4gb/tree/coolfox-4gb) | Launcher and renderer baseline. Includes the 4 December memory changes. |
@@ -131,6 +144,7 @@ A separate command timing pass on `aa03d6a` with `VICTORY_GPU_TIMING=batch` and 
 
 ## Changes and limitations
 
+- **20 Dec** · [Experimental source](https://github.com/Dathinel/victory-4gb/tree/codex/dathi-4gb-dec20) adds RC01 B controls, opt-in indirect command and texture changes, and tests for both WARP and a physical Direct3D 12 adapter. The [test report](https://github.com/Dathinel/victory-4gb/blob/4gb-2026-12-20-preview/docs/dathi-4gb-2026-12-20.md) includes the regression and remaining visual defects.
 - **14 Dec** · Added the Dathi profile with async submission, shared ambient gathering, packed illumination copies, bounded texture cleanup, guarded water initialization and a matching decal relocation scan. Monitor v19 shows measured memory overruns, optional command grouping counters and a separate route example.
 - **14 Dec** · Updated the local dashboard with frame pacing, indirect and compute counts, texture pressure, GPU queue timing and synchronized NVIDIA readings. The PNG report includes the selected scene and a 50 ms coverage strip.
 - **14 Dec** · Added a local performance monitor and separated intentionally excluded pipelines from those still being compiled. The title and monitor changes live in `codex/fps20-4gb`.
@@ -155,6 +169,8 @@ cargo build --locked --profile diag -p victory --features diagnostics
 Report your commit, GPU and VRAM, driver, output size, scaling, cache state, scene, timing window and visible regressions. Compare matched routes and disclose dropped work. Keep the original authors and source links when porting changes. Share text and numerical results only. Keep game files, captures, dumps, private logs and keys out of issues and commits.
 
 ## Credits and license
+
+The [20 December report](https://github.com/Dathinel/victory-4gb/blob/4gb-2026-12-20-preview/docs/dathi-4gb-2026-12-20.md#credits) credits the VIctory, Vodka and VIctory-MA work behind this experiment. Dathinel coordinated testing and development with assistance from Claude Code and Codex.
 
 [Marvisak and the VIctory contributors](https://github.com/Marvisak/VIctory) built the loader, runtime, Direct3D 12 backend and shader recompiler. The two development lines retain separate histories.
 

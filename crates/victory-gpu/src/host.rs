@@ -440,6 +440,7 @@ fn sweep() {
     }
     #[cfg(feature = "diagnostics")]
     crate::book::check();
+    let _probe = crate::queue_probe::enter(crate::queue_probe::Activity::Sweep);
     crate::residency::refresh();
     if crate::residency::pressured() {
         trim_spare_chunks();
@@ -528,6 +529,7 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
+    let _probe = crate::queue_probe::enter(crate::queue_probe::Activity::Retire);
     drop(done);
 }
 
@@ -691,10 +693,30 @@ fn stood(since: std::time::Instant) {
 /// What [`CARD_CLOCK_US`] is measured with.
 struct CardClock {
     fence: ID3D12Fence,
-    /// Signals sent so far; and, while the card has reached the last of
-    /// them, since when and what [`worked`] said then.
-    state: Mutex<(u64, Option<(std::time::Instant, u64)>)>,
+    state: Mutex<ClockState>,
     sent: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct ClockState {
+    sent: u64,
+    // A failed Signal invalidates any watcher of the previous submission.
+    valid: bool,
+    idle: Option<(std::time::Instant, u64)>,
+}
+
+// As in Vodka 7186ecb: a wake alone is not proof of an empty direct queue.
+// UINT64_MAX is the D3D12 removed-device sentinel, not forward progress.
+fn clock_reached(target: u64, completed: u64) -> bool {
+    completed != u64::MAX && completed >= target
+}
+
+#[test]
+fn clock_rejects_old_events_and_removed_devices() {
+    assert!(!clock_reached(17, 16));
+    assert!(clock_reached(17, 17));
+    assert!(clock_reached(17, 23));
+    assert!(!clock_reached(17, u64::MAX));
 }
 
 // SAFETY: a fence (free-threaded) behind a lock.
@@ -713,21 +735,27 @@ fn card_clock_watch(clock: &'static CardClock) {
     loop {
         let target = {
             let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-            while state.0 == seen {
+            while !state.valid || state.sent == seen {
                 state = clock.sent.wait(state).unwrap_or_else(|e| e.into_inner());
             }
-            state.0
+            state.sent
         };
         // SAFETY: the clock's fence and this thread's event.
-        unsafe {
-            if clock.fence.SetEventOnCompletion(target, event).is_ok() {
-                WaitForSingleObject(event, INFINITE);
-            }
-        }
+        let reached = unsafe {
+            clock.fence.SetEventOnCompletion(target, event).is_ok()
+                && WaitForSingleObject(event, INFINITE) == windows::Win32::Foundation::WAIT_OBJECT_0
+                && clock_reached(target, clock.fence.GetCompletedValue())
+        };
         seen = target;
+        if !reached {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| tracing::warn!("unconfirmed card clock wait, excluding it from idle time"));
+            continue;
+        }
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.0 == target && state.1.is_none() {
-            state.1 = Some((std::time::Instant::now(), worked()));
+        if state.valid && state.sent == target && state.idle.is_none() {
+            crate::queue_probe::confirmed();
+            state.idle = Some((std::time::Instant::now(), worked()));
         }
     }
 }
@@ -738,8 +766,8 @@ fn card_clock_line(frames: f64, ms: f64) {
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
-         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest while the title \
-         had not submitted; the submitting thread stood waiting for the card {stood:.1} ms",
+         {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest outside \
+         measured submission work; the submitting thread stood waiting for the card {stood:.1} ms",
         if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
     );
 }
@@ -3975,7 +4003,10 @@ fn relay_worker() {
             }
         };
         match next {
-            Ok(items) => host.relay_land(items, &mut fetch),
+            Ok(items) => {
+                let _probe = crate::queue_probe::enter(crate::queue_probe::Activity::Relay);
+                host.relay_land(items, &mut fetch);
+            }
             Err(target) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
@@ -4730,7 +4761,7 @@ impl Host {
                 let fence = unsafe { self.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
                 Some(CardClock {
                     fence,
-                    state: Mutex::new((0, None)),
+                    state: Mutex::new(ClockState::default()),
                     sent: std::sync::Condvar::new(),
                 })
             })
@@ -4751,15 +4782,22 @@ impl Host {
             return;
         };
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.0 += 1;
+        state.sent += 1;
         // SAFETY: our queue and the clock's fence.
-        let _ = unsafe { self.queue.Signal(&clock.fence, state.0) };
-        if let Some((since, worked_then)) = state.1.take() {
+        state.valid = unsafe { self.queue.Signal(&clock.fence, state.sent) }.is_ok();
+        if let Some((since, worked_then)) = state.idle.take() {
+            crate::queue_probe::sent();
             CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
             CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
         }
+        let valid = state.valid;
         drop(state);
-        clock.sent.notify_one();
+        if valid {
+            clock.sent.notify_one();
+        } else {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| tracing::warn!("failed card clock signal, skipping measurement until next marker"));
+        }
     }
 
     /// Whether the host has what copies in the card's memory need (three
@@ -9575,6 +9613,7 @@ impl Meter {
         late_line(frames);
         crate::queue::behind_line(frames);
         card_clock_line(frames, ms);
+        crate::queue_probe::line();
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);

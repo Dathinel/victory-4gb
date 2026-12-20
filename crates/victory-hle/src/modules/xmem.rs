@@ -1340,11 +1340,17 @@ static BUSY: (Mutex<Option<std::time::Instant>>, AtomicU64, std::sync::atomic::A
 /// More than a quarter of a window, and the calls are what loading waits for
 /// (one thread of the title's makes them); less than a twentieth, they are
 /// not any more.
-struct Busy(std::time::Instant);
+struct Busy {
+    since: std::time::Instant,
+    _probe: victory_gpu::queue_probe::Scope,
+}
 
 impl Busy {
     fn begin() -> Busy {
-        Busy(std::time::Instant::now())
+        Busy {
+            since: std::time::Instant::now(),
+            _probe: victory_gpu::queue_probe::enter(victory_gpu::queue_probe::Activity::Map),
+        }
     }
 }
 
@@ -1357,9 +1363,10 @@ impl Drop for Busy {
     fn drop(&mut self) {
         const WINDOW: std::time::Duration = std::time::Duration::from_millis(250);
         let now = std::time::Instant::now();
-        let all = BUSY.1.fetch_add((now - self.0).as_nanos() as u64, Ordering::Relaxed) + (now - self.0).as_nanos() as u64;
+        let ns = (now - self.since).as_nanos() as u64;
+        let all = BUSY.1.fetch_add(ns, Ordering::Relaxed) + ns;
         let mut began = BUSY.0.lock().unwrap_or_else(|e| e.into_inner());
-        let window = now - *began.get_or_insert(self.0);
+        let window = now - *began.get_or_insert(self.since);
         if window < WINDOW {
             return;
         }

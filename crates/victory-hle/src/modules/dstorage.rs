@@ -784,7 +784,9 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
+        let probe = victory_gpu::queue_probe::enter(victory_gpu::queue_probe::Activity::Storage);
         let result = execute(&job.request);
+        drop(probe);
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);

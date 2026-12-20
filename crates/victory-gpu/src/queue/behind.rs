@@ -145,6 +145,7 @@ impl<W: Work> Lane<W> {
         let number = state.next;
         state.next += 1;
         state.items.push_back(Entry { number, queue, what });
+        crate::queue_probe::arrived();
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -221,13 +222,16 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        use crate::queue_probe::{Phase, phase};
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
                 while state.asked == state.served {
                     if state.items.is_empty() {
+                        phase(Phase::Empty);
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
+                        phase(Phase::Blocked);
                         // It stands at something the CPU may write without
                         // a call of ours.
                         let (back, out) =
@@ -238,6 +242,7 @@ impl<W: Work> Lane<W> {
                         }
                     }
                 }
+                phase(Phase::Running);
                 (state.asked, state.next)
             };
             self.look(limit);
@@ -360,7 +365,13 @@ impl<W: Work> Lane<W> {
                 }
             }
         }
+        if shows {
+            crate::queue_probe::phase(crate::queue_probe::Phase::Present);
+        }
         entry.what.go(forced);
+        if shows {
+            crate::queue_probe::phase(crate::queue_probe::Phase::Running);
+        }
         {
             let mut state = self.lock();
             state.running = None;
@@ -732,6 +743,7 @@ pub(super) fn drain() {
 
 /// A submission of `lists` to queue `this`.
 pub(super) fn submit(this: This, lists: &[This]) {
+    let _probe = crate::queue_probe::enter(crate::queue_probe::Activity::Submit);
     let queue = this as usize;
     if crate::list::thin::on() {
         let recordings = crate::list::thin::submitted(lists);

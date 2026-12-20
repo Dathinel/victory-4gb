@@ -321,13 +321,30 @@ struct Files {
     io: Io,
 }
 
+// Optional cap for machines sharing all logical cores with title and GPU
+// workers. Keep one handle per actual reader, with the same default as before.
+fn reader_count(available: usize, cap: Option<&str>) -> usize {
+    cap.and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&n| n != 0)
+        .unwrap_or(available)
+        .min(available)
+        .max(1)
+}
+
+fn workers() -> usize {
+    static READERS: OnceLock<usize> = OnceLock::new();
+    *READERS.get_or_init(|| {
+        let available = std::thread::available_parallelism().map_or(4, |n| n.get());
+        reader_count(available, std::env::var("VICTORY_DSTORAGE_WORKERS").ok().as_deref())
+    })
+}
+
 impl Files {
     fn new(first: std::fs::File, io: Io) -> Files {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
-            Io::Handles | Io::Direct => workers,
+            Io::Handles | Io::Direct => workers(),
         };
         Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
     }
@@ -629,8 +646,7 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let started = (0..workers)
+        let started = (0..workers())
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
@@ -1771,6 +1787,16 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    #[test]
+    fn reader_cap_never_raises_concurrency_or_disables_streaming() {
+        for invalid in [None, Some("0"), Some("-1"), Some("unlimited"), Some("32")] {
+            assert_eq!(reader_count(16, invalid), 16);
+        }
+        assert_eq!(reader_count(16, Some(" 6 ")), 6);
+        assert_eq!(reader_count(1, Some("4")), 1);
+        assert_eq!(reader_count(16, Some("1")), 1);
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.

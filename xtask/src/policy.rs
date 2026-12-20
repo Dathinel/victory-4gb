@@ -28,6 +28,17 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE-APACHE",
 ];
 
+// The local monitor ships these text sources. Restrict web inputs to their
+// exact Git paths. All size, magic and embedded-data checks still apply.
+const MONITOR_SOURCES: &[&str] = &[
+    "tools/monitor/dashboard.js",
+    "tools/monitor/dashboard.test.js",
+    "tools/monitor/index.html",
+    "tools/monitor/parser.js",
+    "tools/monitor/parser.test.js",
+    "tools/monitor/style.css",
+];
+
 /// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
 const EXCEPTIONS: &[(&str, &str)] = &[(
     "crates/victory-formats/src/bcpack-tables.bin",
@@ -149,6 +160,7 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
     let allowed = ALLOWED_NAMES.contains(&name)
+        || MONITOR_SOURCES.contains(&path)
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
@@ -236,6 +248,37 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+    }
+
+    #[test]
+    fn restricts_web_source_to_named_monitor_files() {
+        for file in super::MONITOR_SOURCES {
+            assert!(check(file, b"// dashboard\n").is_empty(), "{file}");
+        }
+        for path in [
+            "tools/monitor/other.js",
+            "tools/monitor/demo.html",
+            "tools/monitor/other.css",
+            "dashboard.js",
+            "tools/monitor/includes/parser.js",
+            "unrelated/tools/monitor/style.css",
+        ] {
+            assert!(!check(path, b"text").is_empty(), "{path}");
+        }
+    }
+
+    #[test]
+    fn monitor_sources_still_reject_payloads() {
+        let large = vec![b' '; super::MAX_FILE_SIZE + 1];
+        let encoded = vec![b'A'; super::MAX_ENCODED_RUN + 1];
+        let embedded = r"\x3f".repeat(super::MAX_ENCODED_RUN);
+        for file in super::MONITOR_SOURCES {
+            assert!(!check(file, b"DXBC").is_empty(), "{file}");
+            assert!(!check(file, b"source\0").is_empty(), "{file}");
+            assert!(!check(file, &large).is_empty(), "{file}");
+            assert!(!check(file, &encoded).is_empty(), "{file}");
+            assert!(!check(file, embedded.as_bytes()).is_empty(), "{file}");
+        }
     }
 
     #[test]

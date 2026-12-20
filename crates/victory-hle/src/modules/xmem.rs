@@ -516,6 +516,52 @@ struct Physical {
 }
 
 impl Physical {
+    // Like Vodka d494eb0 and VIctory-MA b2dfede, avoid a trip through
+    // the global remapping lock for a proven no-op. Our views can be
+    // larger than one page. Keep the full path on *any* partial match.
+    fn vacant(&self, base: usize, n: usize) -> bool {
+        if n == 0 {
+            return true;
+        }
+        let Some(end) = n.checked_mul(PAGE).and_then(|len| base.checked_add(len)) else {
+            return false;
+        };
+        if base == 0 || !base.is_multiple_of(PAGE) {
+            return false;
+        }
+        // Non-overlapping intervals. The final view starting below end
+        // is the only one that could reach base if none starts inside.
+        match self.views.range(..end).next_back() {
+            None => true,
+            Some((&at, (len, _))) => at.checked_add(*len).is_some_and(|after| after <= base),
+        }
+    }
+
+    fn exact_view(&self, base: usize, wanted: &[usize]) -> bool {
+        if wanted.is_empty() || base == 0 || !base.is_multiple_of(PAGE) {
+            return false;
+        }
+        let Some((len, first)) = self.views.get(&base) else { return false };
+        if wanted.len().checked_mul(PAGE) != Some(*len) || base.checked_add(*len).is_none() {
+            return false;
+        }
+        let table = page_table();
+        wanted.iter().enumerate().all(|(i, id)| {
+            table.pages.get(id).is_some_and(|s| {
+                Arc::ptr_eq(&s.section, &first.section) && first.index.checked_add(i) == Some(s.index)
+            })
+        })
+    }
+
+    // Only standalone page views are eligible in a scatter batch.
+    // A partial view must still go through splitting and guard repair.
+    fn same_page(&self, op: &Op) -> bool {
+        let Some(want) = &op.slice else { return false };
+        self.views.get(&op.at).is_some_and(|(size, s)| {
+            *size == PAGE && s.index == want.index && Arc::ptr_eq(&s.section, &want.section)
+        })
+    }
+
     /// What the page at `at` shows.
     fn slice_at(&self, at: usize) -> Option<Slice> {
         self.views
@@ -612,6 +658,16 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(Default::default);
 
 fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn mapping_table() -> MutexGuard<'static, Physical> {
+    let _probe = victory_gpu::queue_probe::enter(victory_gpu::queue_probe::Activity::MapLock);
+    physical()
+}
+
+fn changing() -> impl Drop {
+    let _probe = victory_gpu::queue_probe::enter(victory_gpu::queue_probe::Activity::MapViews);
+    victory_gpu::title_memory_remapping()
 }
 
 /// The title's pages. Apart from the views: DirectStorage looks pages up at
@@ -996,15 +1052,30 @@ enum Call {
     Commit = 13,
 }
 
-/// Runs `f`, a system call, and counts it while the streaming log is on.
+/// Share the clock read when both the streaming log and queue probe run.
 fn counted<T>(call: Call, f: impl FnOnce() -> T) -> T {
-    if !super::dstorage::stream_log::on() {
+    let stream = super::dstorage::stream_log::on();
+    let probe = victory_gpu::queue_probe::enabled();
+    if !stream && !probe {
         return f();
     }
     let started = std::time::Instant::now();
     let done = f();
-    MAPPING[call as usize].fetch_add(1, Ordering::Relaxed);
-    MAPPING[call as usize + 1].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    let ns = started.elapsed().as_nanos() as u64;
+    if stream {
+        MAPPING[call as usize].fetch_add(1, Ordering::Relaxed);
+        MAPPING[call as usize + 1].fetch_add(ns, Ordering::Relaxed);
+    }
+    if probe {
+        use victory_gpu::queue_probe::MapCall;
+        let kind = match call {
+            Call::Unmap => MapCall::Unmap,
+            Call::Split => MapCall::Split,
+            Call::Map => MapCall::Map,
+            Call::Commit => MapCall::Commit,
+        };
+        victory_gpu::queue_probe::map_call(kind, ns);
+    }
     done
 }
 
@@ -1080,6 +1151,12 @@ pub(crate) fn lift_thread() {
     }
 }
 
+fn reuse_mapping() -> bool {
+    static REUSE: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("VICTORY_MAP_REUSE").is_some_and(|v| v == "1"));
+    *REUSE
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -1095,15 +1172,25 @@ pub extern "system" fn XMemMapPhysicalPages(
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
     let _busy = Busy::begin();
-    let mut physical = physical();
+    let mut physical = mapping_table();
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
+    }
+    if reuse_mapping() {
+        let skip = match &pages {
+            Some(ids) => physical.exact_view(base, ids),
+            None => physical.vacant(base, n),
+        };
+        if skip {
+            victory_gpu::queue_probe::saved_maps(n, pages.is_none());
+            return address;
+        }
     }
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = changing();
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
@@ -1185,9 +1272,9 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
-    let mut physical = physical();
+    let mut physical = mapping_table();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    let _changing = changing();
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1225,7 +1312,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     let mut at = 0;
     while at < pages.len() {
         let _busy = Busy::begin();
-        let mut physical = physical();
+        let mut physical = mapping_table();
         let mut ops: Vec<Op> = Vec::new();
         let mut touched = std::collections::HashSet::new();
         for &(to, from) in &pages[at..] {
@@ -1240,8 +1327,7 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
             ops.push(Op::new(to, slice.flatten()));
             at += 1;
         }
-        let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
+        ok &= change_group(&mut physical, ops);
     }
     ok
 }
@@ -1255,7 +1341,7 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         let _busy = Busy::begin();
         let mut costed = Costed::begin(None);
         let mut ops: Vec<Op> = Vec::new();
-        let mut physical = physical();
+        let mut physical = mapping_table();
         if let Some(costed) = &mut costed {
             costed.waited = costed.started.elapsed().as_nanos() as u64;
         }
@@ -1278,10 +1364,37 @@ fn scatter(wanted: &[(usize, usize)]) -> bool {
         if let Some(costed) = &mut costed {
             costed.pages = Some(ops.len());
         }
-        let _changing = victory_gpu::title_memory_remapping();
-        ok &= change(&mut physical, ops);
+        ok &= change_group(&mut physical, ops);
     }
     ok
+}
+
+// Resolve aliases and cut at dependencies *before* dropping redundant
+// work. Do not reorder entries or treat unknown source pages as valid.
+fn change_group(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    if reuse_mapping() {
+        let n = ops.len();
+        let mut vacant = 0;
+        ops.retain(|op| {
+            if op.slice.is_none() && physical.vacant(op.at, 1) && !physical.holes.contains_key(&op.at) {
+                vacant += 1;
+                return false;
+            }
+            !physical.same_page(op)
+        });
+        let same = n - ops.len() - vacant;
+        if same > 0 {
+            victory_gpu::queue_probe::saved_maps(same, false);
+        }
+        if vacant > 0 {
+            victory_gpu::queue_probe::saved_maps(vacant, true);
+        }
+        if ops.is_empty() {
+            return true;
+        }
+    }
+    let _changing = changing();
+    change(physical, ops)
 }
 
 /// Pages changed under the locks at once.
@@ -1465,7 +1578,10 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
             op.own = true;
         }
     }
-    let done = pool::all(ops);
+    let done = {
+        let _probe = victory_gpu::queue_probe::enter(victory_gpu::queue_probe::Activity::MapBatch);
+        pool::all(ops)
+    };
     let mut ok = true;
     for (op, done) in done {
         match op.slice {
@@ -2113,16 +2229,14 @@ mod tests {
 
     /// A thread that reads a mapped page in place, as the GPU side reads a
     /// texture, never meets the moment in which the runtime has taken the
-    /// page's view away to map it again: mapping the same pages at the same
+    /// page's view away to map it again: switching the pages at the same
     /// address unmaps the view and maps a new one, and without the lock the
     /// reader faults on a page "reserved, never committed" (the crashes of
     /// runs 71 and 74).
     #[test]
     fn a_read_in_place_never_meets_the_gap_of_a_remapping() {
         use std::sync::atomic::{AtomicBool, Ordering};
-        let mut pages = [0usize; 3];
-        let mut n = 3;
-        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let pages = allocate(6);
         let a = XMemVirtualAlloc(
             std::ptr::null_mut(),
             3 * PAGE,
@@ -2131,9 +2245,11 @@ mod tests {
             PAGE_READWRITE,
         );
         assert!(!a.is_null());
-        assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
-        // SAFETY: mapped read-write.
-        unsafe { a.cast::<u8>().write(1) };
+        for triple in pages.chunks_exact(3) {
+            assert_eq!(XMemMapPhysicalPages(a, 3, triple.as_ptr()), a);
+            // SAFETY: both sets are committed read-write when mapped.
+            unsafe { a.cast::<u8>().write(1) };
+        }
         let first = a as usize;
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let reader = {
@@ -2153,15 +2269,73 @@ mod tests {
                 reads
             })
         };
-        for _ in 0..2000 {
-            // The same pages at the same address: the view goes and comes
-            // back, with the same bytes.
-            assert_eq!(XMemMapPhysicalPages(a, 3, pages.as_ptr()), a);
+        for i in 0..2000 {
+            // Always remap, even with VICTORY_MAP_REUSE enabled.
+            assert_eq!(XMemMapPhysicalPages(a, 3, pages[3 * (i % 2)..].as_ptr()), a);
         }
         stop.store(true, Ordering::Relaxed);
         assert!(reader.join().expect("the reader never faulted") > 0);
         assert_eq!(XMemMapPhysicalPages(a, 3, std::ptr::null()), a);
-        assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(6, pages.as_ptr()), 1);
+    }
+
+    #[test]
+    fn reuse_requires_exact_views_no_holes_or_partial_overlaps() {
+        let ids = allocate(4);
+        let other = allocate(2);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 6 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        let start = a.wrapping_byte_add(PAGE);
+        let base = start as usize;
+        assert_eq!(XMemMapPhysicalPages(start, 3, ids.as_ptr()), start);
+        {
+            let table = physical();
+            assert!(table.vacant(base - PAGE, 1));
+            assert!(table.vacant(base + PAGE * 3, 2));
+            assert!(!table.vacant(base - PAGE, 2));
+            assert!(!table.vacant(base + PAGE, 1));
+            assert!(!table.vacant(base, usize::MAX));
+            assert!(!table.vacant(base + 1, 1));
+            assert!(table.exact_view(base, &ids[..3]));
+            assert!(!table.exact_view(base, &ids[..2]));
+            assert!(!table.exact_view(base, &[other[0], ids[1], ids[2]]));
+            assert!(!table.exact_view(base, &[ids[0], ids[2], ids[1]]));
+            assert!(!table.exact_view(base, &[ids[0], ids[1], 0]));
+            assert!(!table.exact_view(base + PAGE, &ids[1..]));
+        }
+        assert_eq!(XMemMapPhysicalPages(start, 3, ids.as_ptr()), start);
+        assert_eq!(XMemMapPhysicalPages(start, 3, std::ptr::null()), start);
+        assert_eq!(XMemMapPhysicalPages(start, 3, std::ptr::null()), start);
+        assert!(physical().vacant(base, 3));
+        assert_eq!(XMemFreePhysicalPages(ids.len(), ids.as_ptr()), 1);
+        assert_eq!(XMemFreePhysicalPages(other.len(), other.as_ptr()), 1);
+    }
+
+    #[test]
+    fn repeated_scatter_preserves_changes_and_alias_dependencies() {
+        let ids = allocate(3);
+        let a = XMemVirtualAlloc(std::ptr::null_mut(), 4 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        assert!(!a.is_null());
+        let at = |i: usize| a as usize + i * PAGE;
+        assert!(scatter(&[(at(0), 0), (at(1), 0), (at(2), 0)]));
+        assert!(scatter(&[(at(0), ids[0]), (at(1), ids[1]), (at(2), ids[2])]));
+        {
+            let table = physical();
+            let op = |i, k| Op::new(at(i), table.slice_at(at(k)));
+            assert!(table.same_page(&op(0, 0)));
+            assert!(!table.same_page(&op(1, 2)));
+            assert!(!table.same_page(&Op::new(at(1), None)));
+        }
+        assert!(scatter(&[(at(0), ids[0]), (at(1), ids[2]), (at(1), ids[1]), (at(3), ids[2])]));
+        assert!(physical().exact_view(at(1), &ids[1..2]));
+        assert!(map_aliases(&[
+            (at(3) as u64, at(2) as u64, PAGE as u64),
+            (at(1) as u64, at(0) as u64, PAGE as u64),
+            (at(3) as u64, at(1) as u64, PAGE as u64),
+        ]));
+        assert!(physical().exact_view(at(3), &ids[..1]));
+        assert!(scatter(&[(at(0), 0), (at(1), 0), (at(2), 0), (at(3), 0)]));
+        assert_eq!(XMemFreePhysicalPages(ids.len(), ids.as_ptr()), 1);
     }
 
     /// A title thread that reads and writes a page of a view while other

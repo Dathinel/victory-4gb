@@ -683,6 +683,24 @@ pub(crate) struct State {
     recording: u64,
 }
 
+// These ranges are only used when the list releases its dynamic slots.
+// Joining adjacent allocations saves a heap lookup and two locks per join.
+// Never span a hole, an allocator wrap, a heap change or another list.
+fn keep_dynamic(ranges: &mut Vec<(usize, u32, u32)>, range: (usize, u32, u32), join: bool) {
+    let (heap, first, n) = range;
+    if join && n != 0
+        && let Some((h, start, count)) = ranges.last_mut()
+        && *h == heap && *count != 0
+        && start.checked_add(*count) == Some(first)
+        && let Some(total) = count.checked_add(n)
+        && first.checked_add(n).is_some()
+    {
+        *count = total;
+        return;
+    }
+    ranges.push(range);
+}
+
 impl Drop for State {
     fn drop(&mut self) {
         for &(heap, first, n) in &self.dynamic {
@@ -2155,7 +2173,7 @@ impl State {
                 }) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                keep_dynamic(&mut self.dynamic, (key.0, index, 1), crate::opt_in!("VICTORY_DYNAMIC_RUNS"));
                 if let Some((a, s)) = &shadow {
                     // SAFETY: a live buffer.
                     let base = unsafe { s.buffer.GetGPUVirtualAddress() };
@@ -2229,7 +2247,7 @@ impl State {
                 }) else {
                     return false;
                 };
-                self.dynamic.push((key.0, index, 1));
+                keep_dynamic(&mut self.dynamic, (key.0, index, 1), crate::opt_in!("VICTORY_DYNAMIC_RUNS"));
                 self.root_srv_slots
                     .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
                 match &shadow {
@@ -4466,8 +4484,8 @@ impl State {
                 continue;
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, first, n));
+            let range = (std::ptr::from_ref(heap) as usize, first, n);
+            keep_dynamic(&mut self.dynamic, range, crate::opt_in!("VICTORY_DYNAMIC_RUNS"));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
@@ -5646,6 +5664,33 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{BAKE_CONSTANT_INDICES, BAKE_RECORD_INDICES, bake_named, staging_budget_per_frame};
+
+    #[test]
+    fn dathi_dynamic_runs_preserve_slot_order_across_heaps_gaps_and_wraps() {
+        let input = [
+            (1, 100, 4), (1, 104, 1), (1, 105, 2), (2, 107, 1), (2, 109, 2),
+            (2, 3, 3), (2, 5, 1), (2, 6, 0), (2, 6, 1), (2, 7, 2),
+        ];
+        let mut plain = Vec::new();
+        let mut runs = Vec::new();
+        for item in input {
+            super::keep_dynamic(&mut plain, item, false);
+            super::keep_dynamic(&mut runs, item, true);
+        }
+        assert_eq!(plain, input);
+        assert_eq!(runs, [
+            (1, 100, 7), (2, 107, 1), (2, 109, 2), (2, 3, 3),
+            (2, 5, 1), (2, 6, 0), (2, 6, 3),
+        ]);
+        let expand = |ranges: &[(usize, u32, u32)]| ranges.iter()
+            .flat_map(|&(h, first, count)| (first..first + count).map(move |i| (h, i)))
+            .collect::<Vec<_>>();
+        assert_eq!(expand(&runs), expand(&plain));
+        let mut edge = vec![(1, u32::MAX - 1, 1)];
+        super::keep_dynamic(&mut edge, (1, u32::MAX, 1), true);
+        super::keep_dynamic(&mut edge, (1, 0, 1), true);
+        assert_eq!(edge.len(), 3);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {

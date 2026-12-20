@@ -4118,9 +4118,11 @@ mod tests {
     /// copied.
     #[test]
     fn the_rest_of_the_one_asking_has_a_number_of_its_own() {
-        // SAFETY: a fresh write-watched allocation, freed at the end.
+        // Use a fresh journal range. Reusing another test's view address
+        // can leave that range excluded from the kernel write-watch query.
+        // SAFETY: a private cell from far(), freed at the end.
         let p = unsafe {
-            VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
+            VirtualAlloc(far(4 * PAGE) as *const _, 4 * PAGE, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE)
         } as usize;
         assert_ne!(p, 0);
         // One range: `ask_ahead` leaves it.

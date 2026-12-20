@@ -1500,53 +1500,41 @@ impl Staging {
             }
             return size;
         }
-        // (A texture with pages in views the runtime keeps in its books
-        // alone, `VICTORY_SOFT_VIEWS`, has no memory to read in place: its
-        // bytes come from the pages, through the copy. `_mapped` is held: no
-        // view becomes one of those before the read in place below is done.)
-        if through_copy() || !crate::watch::soft_runs(start, size).is_empty() {
-            return with_title(self.memory, size, |tiled| {
-                let hash = digest(tiled);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if last.hash == Some(hash) {
-                    return size;
-                }
-                last.hash = Some(hash);
+        // Both guarded paths know the entire layout is present. In either
+        // case a newly available page of zeros can complete a mip without
+        // changing the digest of the partial read.
+        let mut complete = |tiled: &[u8]| {
+            let hash = digest(tiled);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
+            let changed = last.hash != Some(hash);
+            let rebuild = repair && !changed && (last.zero
+                || self.held_levels(self.judgement()) != self.detiled.load(std::sync::atomic::Ordering::Relaxed));
+            if repair {
+                last.partial = None;
+                last.zero = false;
+            }
+            if !changed && !rebuild {
+                return size;
+            }
+            last.hash = Some(hash);
+            if changed {
                 found_blind(last);
-                self.detile(tiled);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
-                size
-            });
+            }
+            self.detile(tiled);
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
+            size
+        };
+        // A deferred view is not readable in place. The guard keeps the
+        // mapping stable until the read and the mip decision are complete.
+        if through_copy() || !crate::watch::soft_runs(start, size).is_empty() {
+            return with_title(self.memory, size, complete);
         }
         // SAFETY: committed memory of the texture's layout size, and it
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
-        let hash = digest(tiled);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        let changed = last.hash != Some(hash);
-        // Only retire the marker on a complete, guarded read. An unlocked
-        // read can race a remap. A zero-only partial read updated the digest
-        // without filling the staging data, even if the mask is unchanged.
-        let rebuild = repair && !changed && (last.zero
-            || self.held_levels(self.judgement()) != self.detiled.load(std::sync::atomic::Ordering::Relaxed));
-        if repair {
-            last.partial = None;
-            last.zero = false;
-        }
-        if !changed && !rebuild {
-            return size;
-        }
-        last.hash = Some(hash);
-        if changed {
-            found_blind(last);
-        }
-        self.detile(tiled);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
-        size
+        complete(tiled)
     }
 
     /// A refresh while the runtime is remapping title memory ([`no_wait`]):
@@ -2258,11 +2246,30 @@ mod title_memory_tests {
 
     #[test]
     fn dathi20_complete_mip_with_unchanged_digest_is_repaired_only_once() {
+        check_complete_mip(false);
+    }
+
+    #[test]
+    fn dathi20_deferred_page_completes_a_mip_without_changing_its_digest() {
+        check_complete_mip(true);
+    }
+
+    fn check_complete_mip(deferred: bool) {
         use crate::{object, resource};
+        use crate::watch::test_books::{IN_BOOKS, books};
         use std::sync::{Arc, atomic::Ordering::Relaxed};
         use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
         use windows::core::Interface;
         use windows_sys::Win32::System::Memory::*;
+
+        // A failing assertion must not leave a dangling test page in the
+        // shared callbacks after the page's storage goes out of scope.
+        struct TestPage((usize, usize, usize));
+        impl Drop for TestPage {
+            fn drop(&mut self) {
+                IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner()).retain(|v| *v != self.0);
+            }
+        }
 
         let Some(_) = crate::host::host() else { return };
         // Exercise the on-demand staging logic even on WARP adapters that
@@ -2315,9 +2322,20 @@ mod title_memory_tests {
                 last.hash.unwrap()
             };
             assert_eq!(s.detiled.load(Relaxed) & 1, 0);
-            // SAFETY: recommit just that page. Windows supplies zeros, so
-            // even the full hash cannot distinguish the two reads.
-            assert_eq!(unsafe { VirtualAlloc(end, 4096, MEM_COMMIT, PAGE_READWRITE) }, end);
+            // The last page becomes available as zeros in either case.
+            // A deferred view still has no Windows mapping at this address.
+            let page = [0u8; 4096];
+            let view = (end as usize, page.len(), page.as_ptr() as usize);
+            let registration = if deferred {
+                books();
+                IN_BOOKS.lock().unwrap().push(view);
+                Some(TestPage(view))
+            } else {
+                // SAFETY: recommit only the page this test decommitted.
+                assert_eq!(unsafe { VirtualAlloc(end, 4096, MEM_COMMIT, PAGE_READWRITE) }, end);
+                None
+            };
+            assert!(super::committed(bytes, size));
             for first in [true, false] {
                 s.dirty.store(false, Relaxed);
                 s.exact.store(true, Relaxed);
@@ -2328,10 +2346,16 @@ mod title_memory_tests {
                 assert_eq!(s.detiled.load(Relaxed) & 1, u32::from(enabled));
                 assert_eq!(s.dirty.load(Relaxed), enabled && first);
             }
+            if let Some(view) = registration {
+                drop(view);
+                // SAFETY: the test owns this allocation until after both iterations.
+                assert_eq!(unsafe { VirtualAlloc(end, 4096, MEM_COMMIT, PAGE_READWRITE) }, end);
+            }
         }
         drop(upload);
         drop(copy);
         assert_eq!(object::slot::<extern "system" fn(object::This) -> u32>(image, 0x10)(image), 0);
+        crate::watch::title_memory_freed(bytes as usize, size);
         // SAFETY: the texture and its staging buffer have been released.
         assert_ne!(unsafe { VirtualFree(bytes.cast(), 0, MEM_RELEASE) }, 0);
     }

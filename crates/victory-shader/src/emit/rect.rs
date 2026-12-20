@@ -22,6 +22,8 @@
 //! halves on either side of the diagonal through it, turning as the three
 //! vertices do), which is the vertex the host takes a flat input from, and
 //! the fourth vertex's integer outputs are the first vertex's.
+//! The optional four-vertex strip is restricted to position-only stages
+//! with no barycentric reads. It may rotate a triangle's first vertex.
 //!
 //! shortcut: that the console takes a rectangle's flat values from its
 //! first vertex follows from the hardware's provoking-vertex setting for
@@ -63,9 +65,57 @@ pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError
     build(outputs, &wanted)
 }
 
+/// Four vertices in one strip, following Vodka 513dffb8 and VIctory-MA.
+/// Keep the six-vertex path for stages that can observe a change of
+/// provoking vertex, including a pixel shader that reads barycentrics.
+pub fn rect_list_strip_gs(vs: &[u8], ps: &[u8]) -> Option<Vec<u8>> {
+    let vertex = Container::parse(vs).ok()?;
+    let pixel = Container::parse(ps).ok()?;
+    let features = u64::from_le_bytes(pixel.part(FourCC::SFI0)?.data.try_into().ok()?);
+    if features & 0x2_0000 != 0 {
+        return None;
+    }
+    let position = |bytes: &[u8]| {
+        let elements = super::signature(bytes).ok()?;
+        let [e] = elements.as_slice() else { return None };
+        (e.kind == 3 && e.comp == 9 && e.cols == 4 && e.col == 0
+            && e.row == Some(0) && e.index == 0 && !e.half
+            && e.name.eq_ignore_ascii_case("SV_Position")).then_some(elements)
+    };
+    let outputs = position(vertex.part(FourCC::OSG1)?.data)?;
+    let inputs = position(pixel.part(FourCC::ISG1)?.data)?;
+    emit_rect(outputs, &inputs, true).ok()
+}
+
 /// [`rect_list_gs`] from the vertex shader's outputs and the pixel
 /// shader's inputs.
-fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+fn build(outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u8>, ShaderError> {
+    emit_rect(outputs, ps_inputs, false)
+}
+
+// D3D takes (a,b,c) and (c,b,d). Rotate the two triangles without
+// flipping either one. A non-rectangle gets 0121 so its last triangle
+// is degenerate even when the original triangle covers the screen.
+fn strip_order<T: Copy, B: Copy>(
+    [p0, p1, p2, fourth]: [T; 4],
+    [c0, c1, c2]: [B; 3],
+    early: B,
+    mut pick: impl FnMut(B, T, T) -> T,
+) -> [T; 4] {
+    let a = pick(c2, p2, p0);
+    let a = pick(early, p1, a);
+    let b = pick(c2, p0, p1);
+    let b = pick(c1, p2, b);
+    let b = pick(c0, fourth, b);
+    let c = pick(c2, p1, p2);
+    let c = pick(early, p0, c);
+    let d = pick(c2, fourth, p1);
+    let d = pick(c1, fourth, d);
+    [a, b, c, pick(c0, p2, d)]
+}
+
+fn emit_rect(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement], strip: bool) -> Result<Vec<u8>, ShaderError> {
+    let vertices = if strip { 4 } else { VERTICES };
     let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
     if outputs.iter().any(|e| e.row.is_none()) {
         return Err(unsupported("a rectangle list output without a register"));
@@ -89,7 +139,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     }
     let mut s = Shader::new(false);
     s.geometry = Some(Geometry {
-        max_vertices: VERTICES,
+        max_vertices: vertices,
     });
     s.inputs = outputs.clone();
     // The primitive id the pixel shader declares, as one more output.
@@ -119,7 +169,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         None => None,
     };
     let scalars: u32 = outputs.iter().map(|e| u32::from(e.cols)).sum();
-    if scalars * VERTICES > MAX_SCALARS {
+    if scalars * vertices > MAX_SCALARS {
         return Err(unsupported(
             "a rectangle list with more output components than a geometry shader emits",
         ));
@@ -157,7 +207,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     }
     // corner[i]: vertex i is the corner between the other two (the first
     // that shares x with one of them and y with the other).
-    let mut corner: Vec<V> = Vec::new();
+    let mut corner = [plain; 3];
     for i in 0..3 {
         let (a, c) = ((i + 1) % 3, (i + 2) % 3);
         let (xa, yc) = (same(&mut s, x[i], x[a]), same(&mut s, y[i], y[c]));
@@ -165,14 +215,15 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         let (one, other) = (both(&mut s, xa, yc), both(&mut s, xc, ya));
         let shares = either(&mut s, one, other);
         let mut here = both(&mut s, shares, plain);
-        for &found in &corner {
+        for &found in &corner[..i] {
             let earlier = not(&mut s, found);
             here = both(&mut s, here, earlier);
         }
-        corner.push(here);
+        corner[i] = here;
     }
 
-    // What the six emitted vertices carry: [element][column][vertex].
+    // [element][column][vertex]. A strip uses just the first four entries.
+    let first_two = strip.then(|| either(&mut s, corner[0], corner[1]));
     let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
     for (id, columns) in corners.iter().enumerate() {
         let float = s.inputs[id].comp == 9;
@@ -192,6 +243,13 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
                     fourth = s.m.select(b, corner[k], opposite, fourth);
                 }
             }
+            if let Some(early) = first_two {
+                let [a, second, c, d] = strip_order([p0, p1, p2, fourth], corner, early, |cond, x, y| {
+                    s.m.select(b, cond, x, y)
+                });
+                out.push([a, second, c, d, d, d]);
+                continue;
+            }
             // Corner first: (v0, v1, v3), (v0, v3, v2). Second: (v0, v1,
             // v2), (v0, v2, v3). Third: (v0, v1, v2), (v0, v3, v1).
             let third = s.m.select(b, corner[0], fourth, p2);
@@ -210,7 +268,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         number = Some((id, n));
     }
     let stream = s.m.i8(0);
-    for vertex in 0..VERTICES as usize {
+    for vertex in 0..vertices as usize {
         for (id, columns) in emitted.iter().enumerate() {
             let name = if s.outputs[id].comp == 9 {
                 "storeOutput.f32"
@@ -232,8 +290,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
             s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
         }
         s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
-        // The strip ends after the first triangle.
-        if vertex == 2 {
+        if !strip && vertex == 2 {
             s.op(b, "cutStream", Attr::NoUnwind, s.t.void, 98, &[stream]);
         }
     }
@@ -354,10 +411,53 @@ mod tests {
         assert!(build(many, &[]).is_err());
     }
 
+    #[test]
+    fn dathi_strip_preserves_diagonal_order_and_winding() {
+        let strip = |k| strip_order([0, 1, 2, 3], [k == 0, k == 1, k == 2], k < 2, |c, a, b| if c { a } else { b });
+        let original = [
+            [[0, 1, 3], [0, 3, 2]],
+            [[0, 1, 2], [0, 2, 3]],
+            [[0, 1, 2], [0, 3, 1]],
+        ];
+        for (k, pair) in original.into_iter().enumerate() {
+            let [a, b, c, d] = strip(k);
+            for (triangle, [i, j, l]) in [[a, b, c], [c, b, d]].into_iter().zip(pair) {
+                assert!([[i, j, l], [j, l, i], [l, i, j]].contains(&triangle));
+            }
+        }
+        assert_eq!(strip(3), [0, 1, 2, 1]);
+    }
+
+    #[test]
+    fn dathi_strip_requires_only_position_and_known_pixel_features() {
+        use crate::dxbc::build as container;
+        use super::super::container::signature;
+        let position = &outputs()[..1];
+        let vs = container(&[(FourCC::OSG1, &signature(position, false))]);
+        let ps = |inputs: &[SigElement], flags: u64| container(&[
+            (FourCC::ISG1, &signature(inputs, true)),
+            (FourCC::SFI0, &flags.to_le_bytes()),
+        ]);
+        let good = ps(position, 0);
+        let gs = rect_list_strip_gs(&vs, &good).unwrap();
+        let parsed = Container::parse(&gs).unwrap();
+        assert_eq!(parsed.part(FourCC::PSV0).unwrap().data[28..34], [2, 0, 4, 0, 1, 1]);
+        let missing = container(&[(FourCC::ISG1, &signature(position, true))]);
+        let extra = container(&[(FourCC::OSG1, &signature(&outputs(), false))]);
+        assert!(rect_list_strip_gs(&vs, &missing).is_none());
+        assert!(rect_list_strip_gs(&vs, &ps(position, 0x2_0000)).is_none());
+        assert!(rect_list_strip_gs(&vs, &ps(&outputs(), 0)).is_none());
+        assert!(rect_list_strip_gs(&extra, &good).is_none());
+        let mut shifted = position.to_vec();
+        shifted[0].row = Some(1);
+        assert!(rect_list_strip_gs(&vs, &ps(&shifted, 0)).is_none());
+        assert!(rect_list_strip_gs(&vs, &good[..20]).is_none());
+    }
+
     /// A vertex shader that passes a position and a float4 through, and a
     /// pixel shader that writes the float4.
     #[cfg(windows)]
-    fn pass_through() -> (super::super::HostShader, super::super::HostShader) {
+    fn pass_through(only_position: bool) -> (super::super::HostShader, super::super::HostShader) {
         let position = SigElement {
             interp: 4,
             usage: 15,
@@ -392,8 +492,17 @@ mod tests {
             usage: 15,
             ..element("SV_Target", 0, 16, 9, 0, 4)
         }];
-        // Vertex: output id from input id. Pixel: target 0 from input 1.
-        for (s, copies) in [(&mut vs, &[(0, 0), (1, 1)][..]), (&mut ps, &[(1, 0)][..])] {
+        // Use actual SV_Position in the strip test, including depth and w.
+        let (vc, pc) = if only_position {
+            vs.inputs.truncate(1);
+            vs.outputs.truncate(1);
+            ps.inputs.truncate(1);
+            ps.inputs[0].usage = 15;
+            (&[(0, 0)][..], &[(0, 0)][..])
+        } else {
+            (&[(0, 0), (1, 1)][..], &[(1, 0)][..])
+        };
+        for (s, copies) in [(&mut vs, vc), (&mut ps, pc)] {
             let b = s.entry;
             for &(from, to) in copies {
                 for col in 0..4 {
@@ -435,7 +544,7 @@ mod tests {
             eprintln!("no SM 6.6 device; skipped");
             return;
         };
-        let (vs, ps) = pass_through();
+        let (vs, ps) = pass_through(false);
         if let Ok(mut v) = super::super::validator::Validator::load(
             super::super::validator::Validator::default_path().as_deref(),
         ) {
@@ -480,5 +589,47 @@ mod tests {
             let missing = half.iter().zip(&whole).filter(|(a, b)| a != b).count();
             assert!(missing >= 24, "{name}: only {missing} texels need the stage");
         }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn dathi_strip_matches_six_vertices_pixel_for_pixel() {
+        use super::super::host::{Draw, Host};
+        let Ok(host) = Host::new(false) else {
+            eprintln!("no SM 6.6 device; skipped");
+            return;
+        };
+        let (vs, ps) = pass_through(true);
+        let base = rect_list_gs(&vs.dxil, Some(&ps.dxil)).unwrap();
+        let strip = rect_list_strip_gs(&vs.dxil, &ps.dxil).unwrap();
+        let root = host.root_signature(&vs, &ps).unwrap();
+        let make = |gs: &[u8]| host.pipeline_with_gs(&root, &vs.dxil, Some(gs), &ps.dxil).unwrap();
+        let (reference, candidate) = (make(&base), make(&strip));
+        for (case, points) in [
+            [[-1., 1., 0.5, 1.], [-1., -1., 0.5, 1.], [1., 1., 0.5, 1.]],
+            [[-0.5, 0.75, 0.5, 1.], [-0.5, -0.5, 0.25, 1.], [0.75, 0.75, 0.625, 1.]],
+            [[-1., 1., 0.5, 1.], [-0.75, -1., 0.5, 1.], [0.5, 0.25, 0.5, 1.]],
+            [[-1., 1., 0.5, 1.], [-1., -1., 0.5, 1.], [1., 1., 0.5, 2.]],
+            [[-1., 1., 0.5, 1.], [-1., 1., 0.5, 1.], [1., 1., 0.5, 1.]],
+        ].into_iter().enumerate() {
+            for order in [[0,1,2], [0,2,1], [1,0,2], [1,2,0], [2,0,1], [2,1,0]] {
+                let vertices = order.map(|i| points[i]).concat();
+                let draw = Draw {
+                    roots: Vec::new(), textures: &[], samplers: &[], vertices: &vertices,
+                    stride: 16, size: (16, 16), mesh_groups: 0,
+                };
+                let expected = host.draw(&root, &reference, &draw).unwrap();
+                let actual = host.draw(&root, &candidate, &draw).unwrap();
+                assert_eq!(expected.len(), 256);
+                if case == 0 {
+                    assert!(expected.iter().all(|p| p[2] == 0.5 && p[3] == 1.0));
+                }
+                assert_eq!(actual.len(), expected.len());
+                for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+                    assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "case {case} order {order:?} pixel {i}");
+                }
+            }
+        }
+        eprintln!("Dathi strip matched 30 draws, 7680 RGBA pixels");
     }
 }

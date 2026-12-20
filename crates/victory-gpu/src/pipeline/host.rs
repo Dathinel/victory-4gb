@@ -705,12 +705,19 @@ impl HostPipeline {
         // shader made. Without it (refused here or by the host) the draws
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
+        let mut strip_gs = None;
         if g.topology.0 == RECTANGLES {
             let ps = stages.get(1).and_then(|(s, _)| s.translated());
             let vs = &stages[0].0.translated()?.host.dxil;
             match victory_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
+            }
+            if rect_gs.is_some() && crate::opt_in!("VICTORY_RECT_STRIP")
+                && g.rasterizer.FillMode == D3D12_FILL_MODE_SOLID && g.samples.Count == 1
+                && let Some(ps) = ps
+            {
+                strip_gs = victory_shader::emit::rect_list_strip_gs(vs, &ps.host.dxil);
             }
         }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
@@ -773,7 +780,26 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        // Keep the original stage and its cache key ready. A refused
+        // strip must not turn a full rectangle into a single triangle.
+        let mut made = if let Some(strip) = &strip_gs {
+            let original = desc.GS;
+            desc.GS = D3D12_SHADER_BYTECODE {
+                pShaderBytecode: strip.as_ptr().cast(),
+                BytecodeLength: strip.len(),
+            };
+            let result = make(&desc, &name(Some(strip)));
+            desc.GS = original;
+            if result.is_err() {
+                tracing::warn!(?shaders, "rectangle strip refused, trying the original six vertices");
+                make(&desc, &name(rect_gs.as_ref()))
+            } else {
+                tracing::info!(?shaders, "VICTORY_RECT_STRIP: four-vertex rectangle pipeline");
+                result
+            }
+        } else {
+            make(&desc, &name(rect_gs.as_ref()))
+        };
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");

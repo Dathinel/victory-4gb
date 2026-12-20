@@ -496,7 +496,22 @@ pub(crate) fn bound_ahead(
     clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
 }
 
-/// [`record_clamp_as`] into `list`'s scratch buffer `dst`, from the state
+/// Batch timestamps normally charge a clamp to the preceding command.
+/// Bracket its dispatch and both sets of barriers separately. A second
+/// marker keeps the setup until the next command out of the clamp time.
+#[cfg(feature = "diagnostics")]
+fn clamp_timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::host::batch_timing()
+            && std::env::var_os("VICTORY_CLAMP_TIMING").is_some_and(|v| v == "1")
+            && !crate::host::dred_on()
+            && crate::capture::folder().is_none()
+            && std::env::var_os("VICTORY_RECORD").is_none()
+    })
+}
+
+/// [`record_clamp`] into `list`'s scratch buffer `dst`, from the state
 /// the list left it in; afterwards the list knows it is readable as
 /// indirect arguments.
 #[allow(clippy::too_many_arguments)]
@@ -511,7 +526,11 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
-    let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    let recorded = record_clamp(
+        c, &list.list, (dst, before), budget, src, count, spec, ahead,
+        #[cfg(feature = "diagnostics")]
+        clamp_timing().then_some(list),
+    );
     if recorded {
         list.indirect_readable(dst);
     }
@@ -524,7 +543,7 @@ fn clamp_into(
 /// their draws ([`bound_ahead`]). False, with nothing recorded, if the
 /// layout or the addresses do not fit the clamp.
 #[allow(clippy::too_many_arguments)]
-fn record_clamp_as(
+fn record_clamp(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
     (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
@@ -533,6 +552,7 @@ fn record_clamp_as(
     count: Option<(&ID3D12Resource, u64)>,
     (kind, stride, records): (u32, u32, u32),
     ahead: bool,
+    #[cfg(feature = "diagnostics")] timed: Option<&HostList>,
 ) -> bool {
     let Some(bytes) = validate_layout(
         (kind, stride, records),
@@ -605,6 +625,10 @@ fn record_clamp_as(
         ),
     ];
     let skip = usize::from(!waits);
+    #[cfg(feature = "diagnostics")]
+    if let Some(list) = timed {
+        list.note_op(|| if ahead { "clamp_ahead" } else { "clamp_single" }.to_owned());
+    }
     unsafe {
         // Earlier shader writes (the title's argument and count passes) first.
         l.ResourceBarrier(&first[skip..]);
@@ -620,7 +644,31 @@ fn record_clamp_as(
         }
         l.ResourceBarrier(&second[skip..]);
     }
+    #[cfg(feature = "diagnostics")]
+    if let Some(list) = timed {
+        list.note_op(|| "after_clamp".to_owned());
+    }
     true
+}
+
+/// Raw command lists in shader tests and microbenchmarks have no host query pool.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn record_clamp_as(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    dst: (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    spec: (u32, u32, u32),
+    ahead: bool,
+) -> bool {
+    record_clamp(
+        c, l, dst, budget, src, count, spec, ahead,
+        #[cfg(feature = "diagnostics")]
+        None,
+    )
 }
 
 /// Select once, before recording any passes. Captures and barrier
@@ -705,7 +753,15 @@ pub(crate) fn open_batch<'a>(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    #[cfg(feature = "diagnostics")]
+    if clamp_timing() {
+        list.note_op(|| "clamp_batch".to_owned());
+    }
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    #[cfg(feature = "diagnostics")]
+    if clamp_timing() {
+        list.note_op(|| "after_clamp".to_owned());
+    }
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -2638,6 +2694,35 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             assert_eq!(rec[5], 0xCAFE_0000 | (i as u32));
         }
         assert_eq!((kept, zeroed), (2, (RECORDS as usize) - 2));
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "requires VICTORY_GPU_TIMING=batch, VICTORY_CLAMP_TIMING=1 and D3D12"]
+    fn batch_timing_brackets_only_recorded_clamps() {
+        use crate::copystat::test_command_samples as samples;
+        assert!(clamp_timing());
+        let host = host().expect("D3D12 adapter");
+        let list = host.new_list().unwrap();
+        let (src, ptr) = host.shared_buffer(256).unwrap();
+        // SAFETY: the source stays mapped and alive until execution completes.
+        unsafe { std::ptr::write_bytes(ptr, 0, 256) };
+        let keys = ["clamp_single", "clamp_ahead", "clamp_batch", "after_clamp", "timing_tail"];
+        let before = keys.map(samples);
+        let spec = (2, 12, 1);
+        assert!(bound(&list, (&src, 1), None, spec).is_none());
+        let single = bound(&list, (&src, 0), None, spec).unwrap();
+        // A rejected GPU address must not leave a diagnostic marker behind.
+        assert!(!clamp_into(&list, clamp().unwrap(), &single, 1, (&src, 0), None, spec, false));
+        let _window = bound_ahead(&list, (&src, 0), spec).unwrap();
+        let (mut table, _batched) = open_batch(&list, (1, &src), []).unwrap();
+        assert!(table.place(1, 0, 2).is_some());
+        list.note_op(|| "timing_tail".to_owned());
+        list.close();
+        host.execute(&[&list]);
+        for ((name, old), expected) in keys.into_iter().zip(before).zip([1, 1, 1, 3, 1]) {
+            assert_eq!(samples(name) - old, expected, "{name}");
+        }
     }
 
     /// Exercises `HostList::indirect_scratch`, `bound`, the scratch buffer's

@@ -1,15 +1,30 @@
-# VIctory 4 GB · Dathi experimental preview
+# VIctory 4 GB · Dathi K experimental preview
 
 **20 December 2026** · RTX 3050 Laptop 4 GB · Windows x64 · Direct3D 12 · Rust · [Source releases](https://github.com/Dathinel/victory-4gb/releases) · [Credits](#credits-and-license)
 
 VIctory runs an Xbox Series title on Windows using files you supply. This fork measures what fits on a 4 GB laptop GPU and publishes the code, settings and frame times behind each result. You need your own game files. This independent project has no affiliation with the developer or publisher.
 
 > [!WARNING]
-> **[20 December preview](https://github.com/Dathinel/victory-4gb/releases/tag/4gb-2026-12-20-preview) (experimental, 24.4% slower on the route with all nine options enabled).** The options are off by default. Water color improved in one comparison, but some textures were missing or distorted. **0 of 270 measured intervals reached 20 FPS.** Keep [Dathi v17 and Monitor v19](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb) as the previous reference.
+> **[Dathi K · 20 December 2026 (experimental, visual defects remain)](https://github.com/Dathinel/victory-4gb/releases/tag/4gb-2026-12-20-queue-preview)**. This source preview keeps deferred views and texture repair off by default. The moving route had fewer long stalls with deferred views. Water, foliage and characters can still render incorrectly. **0 of 630 intervals averaged 20 FPS.**
 
-**En español** · La [versión del 20 de diciembre](https://github.com/Dathinel/victory-4gb/tree/codex/dathi-4gb-dec20) es experimental. Con las nueve opciones activadas el recorrido bajó de **12,44 a 9,41 FPS**. La reparación de texturas por separado recuperó el color del agua al inicio en una prueba. Persisten defectos en la piel y la ropa. La meta de 20 FPS estables sigue pendiente.
+[Source](https://github.com/Dathinel/victory-4gb/tree/codex/dathi-4gb-queue20) · [Settings and measurements](docs/dathi-4gb-2026-12-20-queue.md) · [Download the offline panel, CSV and verifier](https://github.com/Dathinel/victory-4gb/releases/download/4gb-2026-12-20-queue-preview/VIctory-4GB-Dathi-20dic-Cola.zip)
 
-## Results on 20 December
+**En español** · Con las vistas diferidas el recorrido pasó de **10,01 a 13,67 FPS** en dos pares con el mismo ejecutable G. Mejoraron los tirones. En la lancha el rendimiento quedó en unos 16 FPS. La revisión K añade una reparación opcional de texturas. Siguen los defectos en el agua, la vegetación y los personajes. El perfil gráfico se mantuvo igual.
+
+## What improved on the RTX 3050 Laptop 4 GB
+
+| Moving route | Native views | Deferred views |
+| --- | ---: | ---: |
+| FPS across two runs per setting, G | 10.01 | **13.67** |
+| Direct queue gap per frame | 33.54 ms | **6.53 ms** |
+| Intervals containing a frame over 250 ms | 42/60 | **7/60** |
+| Frames within the 50 ms target | 5.42% | 1.62% |
+
+The **36.6%** gain compares two settings in the same G executable in reverse-order pairs. The earlier public release was measured separately. On the stationary boat G averaged 15.98 and 15.97 FPS. In one additional pair on K, adding repair to deferred views changed the route from 13.28 to 13.47 FPS and the boat from 15.84 to 15.59 FPS. That pair is inconclusive.
+
+## Earlier nine-option preview · 20 December
+
+[Earlier preview](https://github.com/Dathinel/victory-4gb/releases/tag/4gb-2026-12-20-preview) (experimental, 24.4% slower on the route with all nine options enabled). This separate comparison used six runs and 270 intervals.
 
 | Test | Configuration | Route | Stationary boat |
 | --- | --- | ---: | ---: |
@@ -24,10 +39,11 @@ Each figure uses total frames divided by elapsed seconds. Six performance runs u
 
 ## Pick the right branch
 
-You are reading **`codex/dathi-4gb-dec20`**. The launcher still defaults to medium. Selecting Dathi alone uses the original preset. See [Reproduce the comparisons](docs/dathi-4gb-2026-12-20.md#reproduce-the-comparisons) for the RC01 B settings and the nine optional changes.
+You are reading **`codex/dathi-4gb-queue20`**. The launcher defaults to medium. Selecting Dathi alone keeps the two new options off. See [the queue preview instructions](docs/dathi-4gb-2026-12-20-queue.md#reproduce-the-comparisons) for the tested builds and options.
 
 | Branch | Purpose |
 | --- | --- |
+| [`codex/dathi-4gb-queue20`](https://github.com/Dathinel/victory-4gb/tree/codex/dathi-4gb-queue20) | Dathi K preview. Confirmed queue gaps, optional deferred views, texture completion and [630 measured intervals](docs/dathi-4gb-2026-12-20-queue.md). |
 | [`codex/dathi-4gb-dec20`](https://github.com/Dathinel/victory-4gb/tree/codex/dathi-4gb-dec20) | Experimental RC01 and 20 December GPU changes, synthetic tests and measured results. |
 | [`codex/fps20-4gb`](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb) | Dathi launcher profile, water and decal fixes, window title, performance monitor and timing experiments. The name refers to the performance target. |
 | [`codex/watch-ranges-4gb`](https://github.com/Dathinel/victory-4gb/tree/codex/watch-ranges-4gb) | Measured 4 GB build used in the December comparison below. |
@@ -41,7 +57,7 @@ The [30 November release](https://github.com/Dathinel/victory-4gb/releases/tag/4
 Use Windows 11 x64, a CPU with AVX2, Visual Studio C++ build tools, a Windows SDK and Rust via rustup. The repository pins Rust 1.98.1. Local verification here used the installed Rust 1.100.0 toolchain and the locked dependencies. The optional x86-64-v3 setting below matches the test CPU. Omit the RUSTFLAGS line for a generic build. The GPU needs Direct3D 12, Shader Model 6.6 and mesh shaders.
 
 ```powershell
-git clone --branch codex/dathi-4gb-dec20 https://github.com/Dathinel/victory-4gb.git
+git clone --branch codex/dathi-4gb-queue20 https://github.com/Dathinel/victory-4gb.git
 cd victory-4gb
 $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'  # used on the Ryzen test machine
 cargo build --release --locked -p victory
@@ -144,6 +160,7 @@ A separate command timing pass on `aa03d6a` with `VICTORY_GPU_TIMING=batch` and 
 
 ## Changes and limitations
 
+- **20 Dec** · [Queue preview](https://github.com/Dathinel/victory-4gb/releases/tag/4gb-2026-12-20-queue-preview) adds per-phase measurements, on-demand mapping of page copies and an optional mip completion fix. The [report](docs/dathi-4gb-2026-12-20-queue.md) covers both the gains and the remaining visual defects.
 - **20 Dec** · [Experimental source](https://github.com/Dathinel/victory-4gb/tree/codex/dathi-4gb-dec20) adds RC01 B controls, opt-in indirect command and texture changes, and tests for both WARP and a physical Direct3D 12 adapter. The [test report](docs/dathi-4gb-2026-12-20.md) includes the regression and remaining visual defects.
 - **14 Dec** · Added the Dathi profile with async submission, shared ambient gathering, packed illumination copies, bounded texture cleanup, guarded water initialization and a matching decal relocation scan. Monitor v19 shows measured memory overruns, optional command grouping counters and a separate route example.
 - **14 Dec** · Updated the local dashboard with frame pacing, indirect and compute counts, texture pressure, GPU queue timing and synchronized NVIDIA readings. The PNG report includes the selected scene and a 50 ms coverage strip.
@@ -169,6 +186,8 @@ cargo build --locked --profile diag -p victory --features diagnostics
 Report your commit, GPU and VRAM, driver, output size, scaling, cache state, scene, timing window and visible regressions. Compare matched routes and disclose dropped work. Keep the original authors and source links when porting changes. Share text and numerical results only. Keep game files, captures, dumps, private logs and keys out of issues and commits.
 
 ## Credits and license
+
+The queue preview adapts [deferred views](https://github.com/MahanYTT/VIctory-MA/commit/f12996ca37026dee17ef0e22f59d26ba5ae2cd1f) and [page reads and tests](https://github.com/MahanYTT/VIctory-MA/commit/fb838e82514ec7ee68a90a3ed238455e107bf579) from MahanYTT's VIctory-MA (GPL-3.0). The queue measurements draw on [Vodka's completion tracking](https://github.com/skuza-oss/vodka/commit/7186ecb369250ce22b4d4b337dc7c33974c03a27).
 
 The [20 December report](docs/dathi-4gb-2026-12-20.md#credits) credits the VIctory, Vodka and VIctory-MA work behind this experiment. Dathinel coordinated testing and development with assistance from Claude Code and Codex.
 

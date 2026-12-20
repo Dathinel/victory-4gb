@@ -222,18 +222,43 @@ static WAITS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64)>>> = Mutex::new(No
 
 /// With `VICTORY_GPU_TIMING`: the commands' time on the card since the last
 /// line by what they ran (a pipeline, or the kind of command): how many,
-/// their microseconds, and the longest one's.
-static COMMANDS_BY_WORK: Mutex<Option<HashMap<String, (u64, u64, u64)>>> = Mutex::new(None);
+/// their nanoseconds, and the longest one's. Flooring each of thousands
+/// of spans to whole microseconds biased short commands towards zero.
+type CommandTimes = HashMap<String, (u64, u64, u64)>;
+static COMMANDS_BY_WORK: Mutex<Option<CommandTimes>> = Mutex::new(None);
 
-/// A command took `ms` on the card (timing run). `op` is its note: the
-/// kind and size first, then the pipeline in brackets, then what it binds.
-pub(crate) fn command_took(op: &str, ms: f64) {
-    let us = (ms * 1e3) as u64;
+fn add_samples(by: &mut CommandTimes, samples: Vec<(f64, String)>) {
+    for (ms, key) in samples {
+        let ns = (ms * 1e6).round() as u64;
+        let e = by.entry(key).or_default();
+        e.0 += 1;
+        e.1 = e.1.saturating_add(ns);
+        e.2 = e.2.max(ns);
+    }
+}
+
+/// The host already produced each key. Take the lock once per complete
+/// list, after readback, without parsing or allocating those keys again.
+pub(crate) fn command_list_took(samples: Vec<(f64, String)>) {
+    if samples.is_empty() {
+        return;
+    }
     let mut by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner());
-    let e = by.get_or_insert_with(HashMap::new).entry(command_key(op)).or_insert((0, 0, 0));
-    e.0 += 1;
-    e.1 += us;
-    e.2 = e.2.max(us);
+    add_samples(by.get_or_insert_with(HashMap::new), samples);
+}
+
+/// Classify the pipeline in a normalized indirect key. Keep missing or
+/// unrecognized stages visible instead of assigning them to graphics.
+fn indirect_class(key: &str) -> Option<usize> {
+    let rest = key.strip_prefix("indirect")?;
+    if !rest.is_empty() && !rest.starts_with(' ') {
+        return None;
+    }
+    Some(match rest.split_whitespace().next() {
+        Some("[compute") => 0,
+        Some("[mesh" | "[amplification" | "[vertex" | "[pixel") => 1,
+        _ => 2,
+    })
 }
 
 #[cfg(test)]
@@ -448,6 +473,35 @@ static HEAP: Counting = Counting;
 
 #[cfg(test)]
 mod command_tests {
+    #[test]
+    fn short_gpu_spans_survive_grouping_and_preserve_the_longest() {
+        use super::{CommandTimes, add_samples};
+        let mut by = CommandTimes::new();
+        let key = "clamp_batch".to_owned();
+        add_samples(&mut by, vec![(0.000_625, key.clone()); 1600]);
+        add_samples(&mut by, vec![(0.001_125, key.clone()), (0.0, "after_clamp".into())]);
+        assert_eq!(by[&key], (1601, 1_001_125, 1125));
+        assert_eq!(by["after_clamp"], (1, 0, 0));
+    }
+
+    #[test]
+    fn indirect_class_keeps_unknown_pipelines_separate() {
+        use super::{command_key, indirect_class};
+        for (raw, expected) in [
+            ("indirect kind 2 [compute 0123] | u5", Some(0)),
+            ("indirect kind 10 [mesh abcd, pixel 1234]", Some(1)),
+            ("indirect kind 1 [vertex abcd]", Some(1)),
+            ("indirect kind 0 [amplification 1, mesh 2]", Some(1)),
+            ("indirect kind 2", Some(2)),
+            ("indirect [unknown a]", Some(2)),
+            ("dispatch 1x1x1 [compute 0123]", None),
+            ("indirect_extra [compute 0123]", None),
+            ("clamp_batch", None),
+        ] {
+            assert_eq!(indirect_class(&command_key(raw)), expected, "{raw}");
+        }
+    }
+
     /// Commands are summed by pipeline and first word; those without a
     /// pipeline by their first two words.
     #[test]
@@ -1345,37 +1399,61 @@ pub(crate) fn log(frames: f64) {
     }
     let by = COMMANDS_BY_WORK.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut by: Vec<_> = by.into_iter().flatten().collect();
-    by.sort_by_key(|&(_, (_, us, _))| std::cmp::Reverse(us));
+    by.sort_by_key(|&(_, (_, ns, _))| std::cmp::Reverse(ns));
     // All of them together, and by their first word: the forty lines below
     // are the heaviest only (100 of 226 ms waited in run 102), and what the
     // commands do not account for is the layer's own lists (the card
     // copies' passes, preludes) and the waits themselves.
     if !by.is_empty() {
-        let mut kinds: Vec<(String, u64, u64)> = Vec::new();
-        for (what, (n, us, _)) in &by {
-            let word = what.split(' ').next().unwrap_or("").to_owned();
+        let mut kinds: Vec<(&str, u64, u64)> = Vec::new();
+        let mut indirect = [(0u64, 0u64); 3];
+        for (what, (n, ns, _)) in &by {
+            if let Some(i) = indirect_class(what) {
+                indirect[i].0 += n;
+                indirect[i].1 += ns;
+            }
+            let word = what.split(' ').next().unwrap_or("");
             match kinds.iter_mut().find(|k| k.0 == word) {
-                Some(k) => (k.1, k.2) = (k.1 + n, k.2 + us),
-                None => kinds.push((word, *n, *us)),
+                Some(k) => (k.1, k.2) = (k.1 + n, k.2 + ns),
+                None => kinds.push((word, *n, *ns)),
             }
         }
         kinds.sort_by_key(|k| std::cmp::Reverse(k.2));
         let all: u64 = kinds.iter().map(|k| k.2).sum();
         let text: Vec<String> =
-            kinds.iter().map(|(word, n, us)| format!("{word} {:.1} ms in {:.0}", *us as f64 / 1e3 / frames, *n as f64 / frames)).collect();
+            kinds.iter().map(|(word, n, ns)| format!("{word} {:.1} ms in {:.0}", *ns as f64 / 1e6 / frames, *n as f64 / frames)).collect();
         tracing::info!(
             "  the card's time by command (timing run), all {} kinds together: {:.1} ms a frame; by first word: {}",
             by.len(),
-            all as f64 / 1e3 / frames,
+            all as f64 / 1e6 / frames,
             text.join(", ")
         );
+        if crate::host::batch_timing() {
+            let [(nc, tc), (ng, tg), (nu, tu)] = indirect;
+            let mut commands = 0u64;
+            let (mut nd, mut td, mut nk, mut tk) = (0u64, 0u64, 0u64, 0u64);
+            for &(word, n, ns) in &kinds {
+                commands += n;
+                match word {
+                    "dispatch" => (nd, td) = (n, ns),
+                    "clamp_batch" | "clamp_single" | "clamp_ahead" => {
+                        nk += n;
+                        tk += ns;
+                    }
+                    _ => {}
+                }
+            }
+            tracing::info!(
+                "GPU totals for {frames:.0} frames (commands/ns): all {commands}/{all}, dispatch {nd}/{td}, clamp {nk}/{tk}, compute indirect {nc}/{tc}, graphics indirect {ng}/{tg}, unknown indirect {nu}/{tu}"
+            );
+        }
     }
-    for (what, (n, us, longest)) in by.into_iter().take(40) {
+    for (what, (n, ns, longest)) in by.into_iter().take(40) {
         tracing::info!(
             "  the card's time by command (timing run): {:.2} ms a frame in {:.1} commands a frame, the longest {:.2} ms: {what}",
-            us as f64 / 1e3 / frames,
+            ns as f64 / 1e6 / frames,
             n as f64 / frames,
-            longest as f64 / 1e3
+            longest as f64 / 1e6
         );
     }
     tracing::info!(

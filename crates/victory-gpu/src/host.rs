@@ -6180,9 +6180,7 @@ impl Host {
             add(C::TimingTruncated, (notes - count) as u64);
             add(C::TimingMeasured, times.len() as u64);
             add(C::TimingUnavailable, (count - times.len()) as u64);
-            for (ms, op) in times {
-                crate::copystat::command_took(&op, ms);
-            }
+            crate::copystat::command_list_took(times);
         }
     }
 
@@ -6529,9 +6527,7 @@ impl Host {
             if timing() {
                 // SAFETY: a plain query.
                 let frequency = unsafe { self.queue.GetTimestampFrequency() }.unwrap_or(1);
-                for (ms, op) in runs[i].slowest(frequency, usize::MAX) {
-                    crate::copystat::command_took(&op, ms);
-                }
+                crate::copystat::command_list_took(runs[i].slowest(frequency, usize::MAX));
             }
             // A submission of one list was never named here (`groups.len()
             // > 1` was the test): the two 50 ms lists of the gameplay
@@ -6970,6 +6966,8 @@ impl HostList {
 
     /// The noted commands that took longest on the GPU, longest first, as
     /// (milliseconds, text) (diagnostics, timing on, after the list ran).
+    /// For a full list the text is the aggregation key. The short report
+    /// keeps the original human-readable description.
     #[cfg(feature = "diagnostics")]
     fn slowest(&self, frequency: u64, n: usize) -> Vec<(f64, String)> {
         let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
@@ -6995,10 +6993,13 @@ impl HostList {
                 } else {
                     stamps[i + 1].saturating_sub(stamps[i])
                 };
-                let label = if batch_timing() {
+                let label = if n != usize::MAX {
+                    notes[i].0.chars().take(300).collect()
+                } else if batch_timing() {
                     crate::copystat::command_key(&notes[i].0)
                 } else {
-                    notes[i].0.chars().take(300).collect()
+                    let raw: String = notes[i].0.chars().take(300).collect();
+                    crate::copystat::command_key(&raw)
                 };
                 Some((ticks as f64 * 1e3 / frequency.max(1) as f64, label))
             })

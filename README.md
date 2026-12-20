@@ -5,19 +5,21 @@
 [Prepublicación K](https://github.com/Dathinel/victory-4gb/releases/tag/4gb-2026-12-20-queue-preview) · [Panel y datos ZIP](https://github.com/Dathinel/victory-4gb/releases/download/4gb-2026-12-20-queue-preview/VIctory-4GB-Dathi-20dic-Cola.zip) · [Código de 4 GB](https://github.com/Dathinel/victory-4gb/tree/codex/dathi-4gb-queue20) · [Versión estable](https://github.com/Dathinel/victory-4gb/releases/tag/4gb-2026-11-30) · [Créditos](#credits-and-license)
 
 > [!WARNING]
-> **Experimental.** Con las vistas diferidas el recorrido pasó de **10,01 a 13,67 FPS** en la misma compilación G. Persisten defectos de imagen. De 630 intervalos medidos, **ninguno promedió 20 FPS**. El mejor intervalo promedió 17,29 FPS.
+> **Experimental.** Con las vistas diferidas el recorrido pasó de **10,01 a 13,67 FPS** en la misma compilación G. Persisten defectos de imagen. Entre la serie publicada con K y los cuatro recorridos posteriores se midieron **56.634 cuadros en 810 intervalos**. Ningún intervalo promedió 20 FPS. El mejor promedió 17,29 FPS.
 
 VIctory ejecuta en Windows un título de Xbox Series con archivos que aporta cada usuario. Este proyecto independiente estudia cómo aprovechar una GPU de 4 GB. No tiene relación oficial con el desarrollador ni con el editor del juego. Estás en la rama de desarrollo de 4 GB. La etiqueta K conserva el código de la prepublicación.
 
-**English summary** · Deferred page views reduced long stalls on the moving route in two reversed pairs on build G. The boat held near 16 FPS. Water, foliage and some characters still render incorrectly. The K source preview leaves the options off by default. Supply your own game files. This branch includes experiments made after the K tag. [Build instructions](#build-and-run-the-4-gb-version) · [Live monitor](#live-measurements) · [GPU findings](docs/dathi-4gb-2026-12-20-indirect.md) · [Measurements](https://github.com/Dathinel/victory-4gb/blob/4gb-2026-12-20-queue-preview/docs/dathi-4gb-2026-12-20-queue.md)
+**English summary** · Deferred page views reduced long stalls on the moving route in two reversed pairs on build G. The boat held near 16 FPS. Water, foliage and some characters still render incorrectly. The K source preview leaves its options off by default. Since K, three mesh shaders recovered their original interpolation and passed validation. Leave redundant mask elimination off on this laptop. Both gameplay pairs ran slower with it enabled. Supply your own game files. This branch includes experiments made after the K tag. [Build instructions](#build-and-run-the-4-gb-version) · [Live monitor](#live-measurements) · [GPU findings](docs/dathi-4gb-2026-12-20-indirect.md) · [Measurements](https://github.com/Dathinel/victory-4gb/blob/4gb-2026-12-20-queue-preview/docs/dathi-4gb-2026-12-20-queue.md)
 
-[Resultados en este PC](#resultados-en-este-pc) · [Tiempo de GPU](#tiempo-de-gpu) · [Calidad visual](#calidad-visual) · [Pruebas descartadas](#pruebas-descartadas) · [Repetir las pruebas](#repetir-las-pruebas) · [Historial](#historial-de-mediciones)
+[Resultados en este PC](#resultados-en-este-pc) · [Tiempo de GPU](#tiempo-de-gpu) · [Shaders](#optimización-de-shaders) · [Prueba de máscaras](#máscaras-durante-el-juego) · [Calidad visual](#calidad-visual) · [Pruebas descartadas](#pruebas-descartadas) · [Repetir las pruebas](#repetir-las-pruebas) · [Historial](#historial-de-mediciones)
 
 ## Resultados en este PC
 
 El cambio con mejor evidencia en movimiento fue **crear las vistas de memoria de las copias solo cuando hacen falta**. Ayudó a evitar pausas durante la carga de recursos. Cuando la escena ya avanzaba sin tirones, el ritmo apenas cambió.
 
-**Qué usar en este equipo.** Tomar el perfil `dathi` como referencia, conservar 16 lectores y 8 hilos de mapeo en esta comparación y probar primero `VICTORY_SOFT_VIEWS=copies` por separado. La [configuración completa de G](https://github.com/Dathinel/victory-4gb/blob/4gb-2026-12-20-queue-preview/docs/dathi-4gb-2026-12-20-queue.md#reproduce-the-comparisons) incluye otros ajustes comunes al control y al candidato. La reparación de texturas de K y la simplificación de máscaras del traductor se evalúan por separado. Las tres opciones siguen desactivadas de fábrica.
+**Qué usar en este equipo.** Tomar el perfil `dathi` como referencia, conservar 16 lectores y 8 hilos de mapeo en esta comparación y probar primero `VICTORY_SOFT_VIEWS=copies` por separado. La [configuración completa de G](https://github.com/Dathinel/victory-4gb/blob/4gb-2026-12-20-queue-preview/docs/dathi-4gb-2026-12-20-queue.md#reproduce-the-comparisons) incluye otros ajustes comunes al control y al candidato. Las vistas diferidas, la reparación de texturas de K, la recuperación de la interpolación de mallas y la simplificación de máscaras siguen desactivadas por defecto.
+
+**Última decisión.** Mantener apagada la simplificación de máscaras. Los shaders generados contienen menos instrucciones. En las dos comparaciones del juego bajaron los FPS. La corrección de mallas recuperó tres shaders para el validador de DirectX. Su efecto en la imagen sigue pendiente de verificación.
 
 | Equipo y perfil | Configuración de los ensayos |
 | --- | --- |
@@ -77,7 +79,7 @@ La preparación representó el 2,46 % en movimiento. Se mantuvieron las barreras
 
 ### Optimización de shaders
 
-La opción `VICTORY_REDUNDANT_MASKS=1` elimina una máscara de bits si la instrucción anterior ya garantiza el resultado. En una muestra de 125 shaders de las órdenes más costosas, 101 redujeron su código y 24 quedaron idénticos. Los 125 pasaron el validador de DirectX en las dos configuraciones. El recuento bajó de 765.991 a 764.243 instrucciones estáticas. Su efecto en FPS y en la imagen del juego sigue pendiente. La opción viene desactivada.
+La opción `VICTORY_REDUNDANT_MASKS=1` elimina una máscara de bits si la instrucción anterior ya garantiza el resultado. En una muestra de 125 shaders de las órdenes más costosas, 101 redujeron su código y 24 quedaron idénticos. Los 125 pasaron el validador de DirectX en las dos configuraciones. El recuento bajó de 765.991 a 764.243 instrucciones estáticas. Una instrucción del programa puede ejecutarse muchas veces o ninguna durante un cuadro.
 
 **Prueba completa sin iniciar el juego.** Se procesaron los mismos 2.287 programas en cada perfil, con y sin la optimización. Se compararon los identificadores y las instrucciones de los que pasaron el validador en ambos casos. Los 125 de la muestra anterior forman parte de estos 2.287.
 
@@ -85,8 +87,30 @@ La opción `VICTORY_REDUNDANT_MASKS=1` elimina una máscara de bits si la instru
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Wave32 de referencia | 2.286 | 2.281 | 1.541 | 740 | 0 |
 | Wave32 con los ajustes de shaders de Dathi | 2.287 | 2.282 | 1.541 | 741 | 0 |
+| Dathi y corrección de interpolación de mallas | 2.287 | **2.285** | 1.544 | 741 | 0 |
 
-Con Dathi el total de instrucciones estáticas bajó de **9.005.910 a 8.977.253** (−28.657, un 0,32 %). El soporte de calcomanías de v17 recuperó un programa de cómputo que fallaba con Wave32 de referencia. Las máscaras conservaron el resultado de validación de cada programa. Siguen pendientes cinco shaders de malla, tres por mezclar modos de interpolación en una fila y dos por superar los 32 KiB de salida. Falta determinar qué escenas los usan.
+**Por qué ahora pasan cuatro programas más.** El soporte de calcomanías de v17 recuperó un programa de cómputo que fallaba en Wave32. En otros tres, el traductor mezclaba dos modos de interpolación dentro de la misma fila. Con `VICTORY_MESH_FLAT_ROWS=1` se recupera la interpolación constante cuando el original la declara para toda la fila. Solo cambiaron esas tres mallas. Las otras 2.284 salidas quedaron idénticas byte a byte.
+
+En los 2.282 programas válidos de Dathi las máscaras ahorraron 28.657 instrucciones. Con las tres mallas recuperadas, el total pasó de **9.010.655 a 8.981.986** (−28.669, un 0,32 %). En cada perfil, las máscaras mantuvieron el resultado de validación de cada programa.
+
+**Dos mallas pendientes.** Cada una declara 33.792 bytes de salida para un límite de 32.768. El controlador de la RTX 3050 aceptó ambas en varios recorridos. El material observado deja dos atributos sin leer, pero otros materiales podrían necesitarlos. Se conservaron todos los atributos y vértices.
+
+### Máscaras durante el juego
+
+Usamos el [mismo ejecutable](https://github.com/Dathinel/victory-4gb/commit/4666263c77167c90eaaa317554d9a16d07ca1a4c) en cuatro pasadas con las vistas diferidas y la corrección de mallas activadas. La primera pareja partió de copias de una caché común. En la segunda invertimos el orden y cada opción reutilizó una copia de su propia caché anterior. Esta serie se compiló con Rust 1.98.1 y los ajustes estándar de CPU.
+
+| Orden | Caché | Máscaras | Hasta empezar a medir | Canalizaciones creadas / cargadas | FPS en movimiento | FPS en lancha |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Común | apagadas | 218,1 s | 50 / 1944 | 13,79 | 16,23 |
+| 2 | Común | activadas | 310,9 s | 1319 / 668 | 13,25 | 15,68 |
+| 3 | Reutilizada | activadas | 206,3 s | 32 / 1934 | 12,88 | 15,78 |
+| 4 | Reutilizada | apagadas | 202,9 s | 62 / 1989 | 13,76 | 16,39 |
+
+**Qué pasó en este PC.** Con la caché común, el cambio de shaders coincidió con 1.319 canalizaciones nuevas frente a 50. La medición empezó 93 segundos más tarde. La caché reutilizada redujo esa diferencia a 3,4 segundos. Con las máscaras activas, el promedio en movimiento bajó un 3,9 % con la caché común y un 6,3 % con las cachés reutilizadas. En la lancha bajó un 3,4 % y un 3,7 %, respectivamente.
+
+**Dónde investigar ahora.** Con las cachés reutilizadas y en movimiento, el hueco de la cola pasó de 6,37 a 11,54 ms por cuadro al activar las máscaras. La espera por falta de entradas que coincidió con el mapeo apenas cambió, de 0,93 a 0,94 ms. Conviene separar la preparación de comandos y las esperas de CPU. La carga de dibujo varió y solo se hizo una pareja por condición de caché.
+
+La RTX 3050 aceptó las tres mallas corregidas en las cuatro pasadas. Se midieron 13.395 cuadros en 180 intervalos. El mejor promedió 16,89 FPS. Hubo demoras en el muestreo de NVIDIA en las pasadas 2 y 3. Los tiempos y cuadros se obtuvieron directamente del motor. Las capturas se mantuvieron apagadas para medir.
 
 [Desglose, pruebas y método del traductor](docs/dathi-4gb-2026-12-20-indirect.md) · [Datos por intervalo y programa](https://github.com/Dathinel/victory-4gb/blob/codex/dathi-4gb-queue20/docs/dathi-4gb-2026-12-20-indirect.json)
 
@@ -210,11 +234,11 @@ A separate command timing pass on `aa03d6a` with `VICTORY_GPU_TIMING=batch` and 
 
 ## Pick the right branch
 
-You are reading **`codex/dathi-4gb-queue20`**. The launcher defaults to medium. Selecting Dathi alone leaves deferred views, texture repair and mask folding off. See [the queue preview instructions](docs/dathi-4gb-2026-12-20-queue.md#reproduce-the-comparisons) for the tested builds and options.
+You are reading **`codex/dathi-4gb-queue20`**. The launcher defaults to medium. Selecting Dathi alone leaves deferred views, texture repair, mask folding and mesh interpolation repair off. See [the queue preview instructions](docs/dathi-4gb-2026-12-20-queue.md#reproduce-the-comparisons) for the tested builds and options.
 
 | Branch | Purpose |
 | --- | --- |
-| [`codex/dathi-4gb-queue20`](https://github.com/Dathinel/victory-4gb/tree/codex/dathi-4gb-queue20) | Dathi K plus opt-in shader folding and GPU timings. Deferred views, texture completion and [630 measured intervals](docs/dathi-4gb-2026-12-20-queue.md). |
+| [`codex/dathi-4gb-queue20`](https://github.com/Dathinel/victory-4gb/tree/codex/dathi-4gb-queue20) | Dathi K plus opt-in mask folding, mesh interpolation repair and GPU timings. Deferred views, texture completion and [630 measured intervals](docs/dathi-4gb-2026-12-20-queue.md). |
 | [`codex/dathi-4gb-dec20`](https://github.com/Dathinel/victory-4gb/tree/codex/dathi-4gb-dec20) | Experimental RC01 and 20 December GPU changes, synthetic tests and measured results. |
 | [`codex/fps20-4gb`](https://github.com/Dathinel/victory-4gb/tree/codex/fps20-4gb) | Dathi launcher profile, water and decal fixes, window title, performance monitor and timing experiments. The name refers to the performance target. |
 | [`codex/watch-ranges-4gb`](https://github.com/Dathinel/victory-4gb/tree/codex/watch-ranges-4gb) | Measured 4 GB build used in the December history above. |
@@ -225,7 +249,7 @@ The [30 November release](https://github.com/Dathinel/victory-4gb/releases/tag/4
 
 ## Build and run the 4 GB version
 
-Use Windows 11 x64, a CPU with AVX2, Visual Studio C++ build tools, a Windows SDK and Rust via rustup. The repository pins Rust 1.98.1. Gameplay measurements used Rust 1.100.0 with locked dependencies. CI and the additional translator checks used Rust 1.98.1. The optional x86-64-v3 setting below matches the test CPU. Omit the RUSTFLAGS line for a generic build. The GPU needs Direct3D 12, Shader Model 6.6 and mesh shaders.
+Use Windows 11 x64, a CPU with AVX2, Visual Studio C++ build tools, a Windows SDK and Rust via rustup. The repository pins Rust 1.98.1. The G and K measurements used Rust 1.100.0 with locked dependencies. CI, the translator checks and the four mesh runs used Rust 1.98.1. The optional x86-64-v3 setting below matches the test CPU. Omit the RUSTFLAGS line for a generic build or for the four mesh runs. The GPU needs Direct3D 12, Shader Model 6.6 and mesh shaders.
 
 ```powershell
 git clone --branch codex/dathi-4gb-queue20 https://github.com/Dathinel/victory-4gb.git
@@ -266,7 +290,7 @@ Use a fresh log filename for each run. If your shell wraps stderr lines, redirec
 
 ## Changes and limitations
 
-- **20 Dec** · [After the K tag](docs/dathi-4gb-2026-12-20-indirect.md) the 4 GB branch separates compute and graphics timings and adds optional redundant mask elimination. The original tag and defaults remain unchanged.
+- **20 Dec** · [After the K tag](docs/dathi-4gb-2026-12-20-indirect.md) the 4 GB branch separates compute and graphics timings and adds optional redundant mask elimination and restores explicitly constant mesh outputs on request. The original tag and defaults remain unchanged.
 
 - **20 Dec** · [Queue preview](https://github.com/Dathinel/victory-4gb/releases/tag/4gb-2026-12-20-queue-preview) adds per-phase measurements, on-demand mapping of page copies and an optional mip completion fix. The [report](docs/dathi-4gb-2026-12-20-queue.md) covers both the gains and the remaining visual defects.
 - **20 Dec** · [Experimental source](https://github.com/Dathinel/victory-4gb/tree/codex/dathi-4gb-dec20) adds RC01 B controls, opt-in indirect command and texture changes, and tests for both WARP and a physical Direct3D 12 adapter. The [test report](docs/dathi-4gb-2026-12-20.md) includes the regression and remaining visual defects.

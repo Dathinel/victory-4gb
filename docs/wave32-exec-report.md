@@ -13,11 +13,11 @@ Base: [fxceless/victory-fork PR 1124, commit 887d053](https://github.com/fxceles
 To reproduce, use a checkout at the base above. Save the two patches beside the checkout. On Windows PowerShell:
 
 ```powershell
-git apply ../wave32-exec-regression.patch
+git apply ../wave32-exec-regression.patch.txt
 $env:VICTORY_WAVE_WIDE = "1"
 $env:VICTORY_WAVE_WHY = "1"
 cargo test --locked -p victory-shader --lib multi_wave_stores_respect_exec_after_the_join -- --nocapture
-git apply ../wave32-exec-candidate.patch
+git apply ../wave32-exec-candidate.patch.txt
 cargo test --locked -p victory-shader --lib multi_wave_stores_respect_exec_after_the_join -- --nocapture
 ```
 

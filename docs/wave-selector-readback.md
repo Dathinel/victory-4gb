@@ -15,7 +15,7 @@ Tested integration: a84cec8 (PR #695 selector on the 4a11834 tree with #799). Th
 
 The ordinary form produced an incomplete word in four cases; the specific winning half is not guaranteed where both host waves store to the same address. With the exact hash selected all eight matched. Both forms passed DXIL validation offline. WARP refused pipeline creation for both forms on this machine; it supplied no numeric results. These checks do not establish the outputs of the two real water shaders.
 
-Apply wave-selector-readback.patch to a checkout of a84cec8. The fixture below is generated test data. Use PowerShell to run the same test twice:
+Apply wave-selector-readback.patch.txt to a checkout of a84cec8. The fixture below is generated test data. Use PowerShell to run the same test twice:
 
 ```powershell
 $env:CODEX_OR_FIXTURE = Join-Path $env:TEMP ([guid]::NewGuid().ToString() + '.cdxil')
@@ -34,7 +34,7 @@ Fixture SHA-256: 6AD8B9D8761959C075A6EE50E88668D46904C1B7AFC343E8A2A5E8D0D8B181E
 
 On the same RTX 3050 Laptop integration, a second synthetic fixture writes s7 to byte offset 4*t for each active lane t. Nine thresholds (0, 1, 10, 31, 32, 33, 40, 63, 64) yielded 274 active and 302 inactive slots. The ordinary form returned incorrect values in all 200 active slots belonging to thresholds above 32. At threshold 33, lanes 0 and 32 returned 0000ffff and 00010000; the selective wave-wide form gave 0001ffff to both. The selected form matched the oracle in every active slot. Inactive slots read zero in both arms. The shader bytes and D3D12 adapter were identical between arms; the CLI independently reported the fixture hash below. The adapter reported a wave size range of 32 to 32. Local WARP reported 4 to 4 and refused the requested 32-lane pipeline.
 
-Use a clean checkout of a84cec8, apply wave-selector-lane-readback.patch, and run the commands below. These numbers apply to a synthetic OR, not the water passes. An independent RTX 3070 report found near-white window rendering when both water hashes were selected; the same scene stayed clear without those hashes ([controlled comparison](https://github.com/fxceless/victory-fork/pull/823#issuecomment-7162022167)).
+Use a clean checkout of a84cec8, apply wave-selector-lane-readback.patch.txt, and run the commands below. These numbers apply to a synthetic OR, not the water passes. An independent RTX 3070 report found near-white window rendering when both water hashes were selected; the same scene stayed clear without those hashes ([controlled comparison](https://github.com/fxceless/victory-fork/pull/823#issuecomment-7162022167)).
 
 ```powershell
 $env:CODEX_OR_FIXTURE = Join-Path $env:TEMP ([guid]::NewGuid().ToString() + '.cdxil')

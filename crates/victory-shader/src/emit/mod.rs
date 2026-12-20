@@ -230,11 +230,28 @@ pub fn builder_bounds() -> bool {
 ///   64 the dwords of one console load read by one call for every four
 ///   (not on unless asked: `127` is every pass with it).
 ///
+/// With folding enabled, `VICTORY_REDUNDANT_MASKS=1` also drops integer
+/// masks already implied by the preceding instruction. This opt-in is
+/// separate from the numeric mask, including the historical all-bits value.
+///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+    *PASSES.get_or_init(|| {
+        with_redundant_masks(
+            parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()),
+            std::env::var_os("VICTORY_REDUNDANT_MASKS").is_some_and(|v| v == "1"),
+        )
+    })
+}
+
+fn with_redundant_masks(passes: u32, enabled: bool) -> u32 {
+    if enabled && passes & bitcode::opt::FOLD != 0 {
+        passes | bitcode::opt::REDUNDANT_MASKS
+    } else {
+        passes
+    }
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -1311,6 +1328,12 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("127")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
+        let extra = super::bitcode::opt::REDUNDANT_MASKS;
+        assert_eq!(all & extra, 0);
+        assert_eq!(super::with_redundant_masks(all, false), all);
+        assert_eq!(super::with_redundant_masks(usual, true), usual | extra);
+        assert_eq!(super::with_redundant_masks(1, true), 1);
+        assert_eq!(super::with_redundant_masks(0, true), 0);
     }
 
     #[test]

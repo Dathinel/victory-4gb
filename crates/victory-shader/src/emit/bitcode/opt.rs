@@ -60,6 +60,8 @@ pub const FIRST: u32 = 32;
 /// the yard's frame replayed turn by turn, dispatches and draws 18.47 -> 18.45
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
+/// Extra integer folding, requested separately from the numeric pass mask.
+pub const REDUNDANT_MASKS: u32 = 1 << 7;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
 /// Every pass.
@@ -493,10 +495,40 @@ impl Module {
         self.int_const(ty, signed(bits, x & mask(bits)))
     }
 
+    /// An AND can reuse its input if every bit that can be set in that
+    /// input survives the mask. Inspect just one producer and never move
+    /// or duplicate it. Arithmetic right shifts can set the high bits.
+    fn already_masked(&self, value: V, keep: u64, bits: u32) -> Option<V> {
+        let V::Inst(i) = value else { return None };
+        if bits == 0 || bits > 64 {
+            return None;
+        }
+        let Op::Bin(op, a, b) = self.insts[i as usize].op else {
+            return None;
+        };
+        let possible = match op {
+            Bin::And => self.int_k(b).or_else(|| self.int_k(a))?.1,
+            Bin::LShr | Bin::Shl => {
+                let shift = self.int_k(b)?.1;
+                if shift >= u64::from(bits) {
+                    return None;
+                }
+                let all = mask(bits);
+                if matches!(op, Bin::LShr) {
+                    all >> shift
+                } else {
+                    (all << shift) & all
+                }
+            }
+            _ => return None,
+        };
+        (possible & !keep == 0).then_some(value)
+    }
+
     /// The value instruction `i` is known to have without it, if any: a
     /// constant or an earlier value. May instead give `i` simpler operands
     /// (`changed` says so).
-    fn simplify(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+    fn simplify(&mut self, i: u32, changed: &mut bool, masks: bool) -> Option<V> {
         let ty = self.insts[i as usize].ty;
         match self.insts[i as usize].op {
             Op::Bin(op, a, b) => {
@@ -541,6 +573,8 @@ impl Module {
                     (Bin::Or, _, Some(m)) if m == all => Some(b),
                     (Bin::Or, Some(m), _) if m == all => Some(a),
                     (Bin::And | Bin::Or, _, _) if a == b => Some(a),
+                    (Bin::And, _, Some(keep)) if masks => self.already_masked(a, keep, bits),
+                    (Bin::And, Some(keep), _) if masks => self.already_masked(b, keep, bits),
                     _ => None,
                 }
             }
@@ -888,7 +922,7 @@ impl Module {
                     continue;
                 }
                 if passes & FOLD != 0
-                    && let Some(v) = self.simplify(i, &mut changed)
+                    && let Some(v) = self.simplify(i, &mut changed, passes & REDUNDANT_MASKS != 0)
                 {
                     repl[i as usize] = Some(v);
                     changed = true;
@@ -1397,6 +1431,48 @@ mod tests {
         let stores = stores(&m, b);
         assert_eq!(stores, [vec![x, four], vec![minus4, wide]]);
         m.write();
+    }
+
+    #[test]
+    fn redundant_masks_only_remove_bits_proven_zero() {
+        for enabled in [false, true] {
+            let Kit { mut m, b, reads, writes, .. } = kit();
+            let one = m.i32(1);
+            let x = m.call(b, reads, vec![one, one]);
+            let low = m.i32(15);
+            let keep = m.i32(31);
+            let narrow = m.i32(7);
+            let shift = m.i32(27);
+            let high = m.i32(0xf800_0000);
+            let wide = m.i32(32);
+            let mut expected = Vec::new();
+            for (op, a, bval, mask, reverse, removable) in [
+                (Bin::And, low, x, keep, false, true),
+                (Bin::And, x, low, keep, true, true),
+                (Bin::And, x, low, narrow, false, false),
+                (Bin::LShr, x, shift, keep, true, true),
+                (Bin::LShr, x, shift, low, false, false),
+                (Bin::Shl, x, shift, high, false, true),
+                (Bin::Shl, x, shift, keep, false, false),
+                (Bin::AShr, x, shift, keep, false, false),
+                (Bin::LShr, x, x, keep, false, false),
+                (Bin::LShr, x, wide, keep, false, false),
+                (Bin::Or, x, low, keep, false, false),
+            ] {
+                let input = m.bin(b, op, a, bval);
+                let result = if reverse {
+                    m.bin(b, Bin::And, mask, input)
+                } else {
+                    m.bin(b, Bin::And, input, mask)
+                };
+                m.call(b, writes, vec![input, result]);
+                expected.push(vec![input, if enabled && removable { input } else { result }]);
+            }
+            m.terminate(b, Term::Ret);
+            m.optimise(if enabled { FOLD | REDUNDANT_MASKS } else { FOLD });
+            assert_eq!(stores(&m, b), expected);
+            m.write();
+        }
     }
 
     #[test]
@@ -2209,6 +2285,7 @@ mod tests {
                 FOLD | FACTS,
                 FOLD | REUSE | DEAD,
                 ALL,
+                ALL | REDUNDANT_MASKS,
             ] {
                 let mut m = random_program(seed);
                 m.optimise(passes);

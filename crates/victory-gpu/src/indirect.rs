@@ -642,10 +642,10 @@ fn batch_clamp() -> Option<&'static Clamp> {
 /// and the scratch buffer its places are in. Replaces the list's compute
 /// root signature and pipeline (callers bind theirs after). `None` if the
 /// clamp is not available.
-pub(crate) fn open_batch(
+pub(crate) fn open_batch<'a>(
     list: &HostList,
     source: (u64, &ID3D12Resource),
-    recent: &[(u64, ID3D12Resource)],
+    recent: impl IntoIterator<Item = (u64, &'a ID3D12Resource)>,
 ) -> Option<(batch::Table, ID3D12Resource)> {
     let c = batch_clamp()?;
     let budget = list.budget()?;
@@ -659,13 +659,13 @@ pub(crate) fn open_batch(
     let mut ids = [0u64; batch::SOURCES];
     let mut sources = [gpu(source.1)?; batch::SOURCES];
     ids[0] = source.0;
-    let others = recent.iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
+    let others = recent.into_iter().filter(|r| r.0 != source.0).take(batch::SOURCES - 1);
     for (i, (id, buffer)) in others.enumerate() {
         if let Some(at) = gpu(buffer) {
             // Bound, and read only if a job names it: kept alive like the
             // copies draws read (`Shadow::refresh`).
             list.keep(buffer);
-            (ids[i + 1], sources[i + 1]) = (*id, at);
+            (ids[i + 1], sources[i + 1]) = (id, at);
         }
     }
     #[cfg(feature = "diagnostics")]
@@ -1027,6 +1027,65 @@ void main() {
         set(content[at]);
         assert_eq!(run(&mut warp, 2), [0, 1, 0]);
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+    }
+
+    /// Compare all four words of every stored hash with the original
+    /// shader, including an unaligned first and partial final piece.
+    #[test]
+    #[ignore = "requires a WARP adapter and the system HLSL compiler"]
+    fn warp_hash_batch_matches_original_and_leaves_gaps_untouched() {
+        use crate::host::hash_batch;
+        use crate::shadow::CardSpan;
+
+        let mut warp = WarpHarness::new().expect("WARP required");
+        let plain = compile_cs(&warp.device, crate::host::CARD_COMPARE).unwrap();
+        let short = hash_batch::make(&warp.device, &plain.root, false).unwrap();
+        let wide = hash_batch::make(&warp.device, &plain.root, true).unwrap();
+        const SIZE: usize = 26 << 16;
+        const PIECES: usize = 27;
+        const WORDS: usize = PIECES * 4;
+        let (_now, now_ptr, now_gpu) = warp.shared_buffer(SIZE as u64);
+        let (_hashes, hashes_ptr, hashes_gpu) = warp.shared_buffer((WORDS * 4) as u64);
+        let (_differs, differs_ptr, differs_gpu) = warp.shared_buffer(256);
+        let runs = [(0, 2), (3, 1), (5, 2), (8, 3), (12, 1), (15, 9), (26, 1)]
+            .map(|(first, pieces)| CardSpan { first, pieces, skew: 7, from: 0, to: 0 });
+        let run = |warp: &mut WarpHarness, batch: Option<&hash_batch::Pipeline>, expected: usize| -> [u32; WORDS] {
+            // SAFETY: no run is outstanding. The three mappings and their
+            // resources outlive both submissions. The last 7 bytes of the
+            // input lie in piece 26. Rounding down by 16 stays inside.
+            unsafe {
+                std::ptr::write_bytes(hashes_ptr, 0xa5, WORDS * 4);
+                std::ptr::write_bytes(differs_ptr, 0x3c, 256);
+                warp.list.SetComputeRootSignature(&plain.root);
+                warp.list.SetPipelineState(batch.map_or(&plain.pso, |p| &p.pso));
+                warp.list.SetComputeRootShaderResourceView(1, now_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                let issued = hash_batch::record(&warp.list, &runs, SIZE as u32, batch);
+                assert_eq!(issued, expected);
+            }
+            warp.submit_and_wait();
+            // SAFETY: the queue has finished writing the mapped buffers.
+            unsafe {
+                let flags = std::slice::from_raw_parts(differs_ptr, 256);
+                assert!(flags.iter().all(|&v| v == 0x3c));
+                std::array::from_fn(|i| hashes_ptr.cast::<u32>().add(i).read_volatile())
+            }
+        };
+        for seed in [13usize, 153] {
+            let content: Vec<u8> = (0..SIZE).map(|i| (i * seed + i / 251) as u8).collect();
+            // SAFETY: the buffer has SIZE bytes and no outstanding users.
+            unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, SIZE) };
+            let reference = run(&mut warp, None, 7);
+            assert_eq!(run(&mut warp, Some(&short), 4), reference);
+            assert_eq!(run(&mut warp, Some(&wide), 2), reference);
+            for (i, hash) in reference.chunks_exact(4).enumerate() {
+                let selected = runs.iter().any(|span| {
+                    (span.first..span.first + span.pieces).contains(&(i as u32))
+                });
+                assert_eq!(hash != [0xa5a5_a5a5; 4], selected, "piece {i}");
+            }
+        }
     }
 
     /// What the passes over copies in the card's memory cost on the card
@@ -3307,7 +3366,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             // More batches than one scratch buffer holds.
             for k in 0..12u32 {
                 let (mut table, scratch) =
-                    open_batch(&list, (1, &sources[0]), &[(1, sources[0].clone()), (2, sources[1].clone())]).unwrap();
+                    open_batch(&list, (1, &sources[0]), [(1, &sources[0]), (2, &sources[1])]).unwrap();
                 // SAFETY: an open list; the worker's root signature and
                 // pipeline; buffers the test holds until the list has run.
                 unsafe {

@@ -141,6 +141,9 @@ pub(crate) struct Shadow {
     /// Ranges shaders of a submission not yet copied back may be writing:
     /// title memory there is older than the copy.
     pending: Mutex<Vec<(usize, usize)>>,
+    /// Set before the first pending range and never reset, even by the
+    /// relay. Includes heap-picked writes unlike the recording flag.
+    ever_pending: std::sync::atomic::AtomicBool,
     /// With [`relay`]: how many submissions not yet copied back declared
     /// each range of `pending` ([`Flights`]). Locked inside `pending`'s
     /// lock.
@@ -667,7 +670,10 @@ impl SentRuns {
             return;
         }
         match self.0.iter_mut().find(|s| s.0 == number) {
-            Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
+            Some((_, all)) => {
+                all.extend(ranges);
+                join_in_place(all);
+            }
             None => self.0.push((number, ranges)),
         }
     }
@@ -707,6 +713,7 @@ impl SentRuns {
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
+    let read_first = crate::opt_in!("VICTORY_CARD_DIRTY_READ_FIRST");
     let mut out = Vec::new();
     let mut carded = CARDED.lock().unwrap_or_else(|e| e.into_inner());
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
@@ -717,7 +724,12 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
         let ranges = shadow
             .card
             .as_ref()
-            .filter(|c| c.touched.swap(false, Ordering::AcqRel))
+            .filter(|c| {
+                // Avoid taking write ownership of clean cache lines. A writer
+                // arriving after a clean read leaves the flag set for next time.
+                (!read_first || c.touched.load(Ordering::Acquire))
+                    && c.touched.swap(false, Ordering::AcqRel)
+            })
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
                 let ranges = joined(std::mem::take(&mut *dirty));
@@ -836,25 +848,41 @@ pub(crate) fn carded_copies() -> Vec<Arc<Shadow>> {
 
 /// Ranges in order, those that overlap or touch as one.
 fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    join_in_place(&mut ranges);
+    ranges
+}
+
+fn join_in_place(ranges: &mut Vec<(usize, usize)>) {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, kept| {
+        if next.0 > kept.1 {
+            return false;
         }
-    }
-    out
+        kept.1 = kept.1.max(next.1);
+        true
+    });
 }
 
-/// Runs of pieces to hash again (`Host::card_before`), those that overlap
-/// or touch as one, in order: every piece of `runs` is in the result once
-/// and no other piece is. Ranges sent up lie close together (514 a frame
-/// for 87 MB in run 102), and each had a pass of its own over its pieces,
-/// so a piece that held several ranges was hashed once for each.
-pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
+/// The offsets returned by `card_dirty` are sorted. Rounding to pieces
+/// preserves that order, so merge straight into the current hash pass.
+/// Only combine spans of one buffer, never two different bindings.
+pub(crate) fn push_piece_run(out: &mut Vec<CardSpan>, run: CardSpan) {
+    if let Some(last) = out.last_mut() {
+        debug_assert!(last.first <= run.first && last.skew == run.skew);
+        if run.first <= last.first + last.pieces {
+            last.pieces = last.pieces.max(run.first + run.pieces - last.first);
+            last.to = last.to.max(run.to);
+            return;
+        }
+    }
+    out.push(run);
+}
+
+/// Reference for the streaming merge, also accepts unordered spans.
+#[cfg(test)]
+fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
     runs.sort_unstable_by_key(|r| r.first);
     let mut out: Vec<CardSpan> = Vec::new();
     for run in runs {
@@ -912,7 +940,26 @@ fn card_hashed_of(start: usize, size: usize, piece: usize) -> (usize, usize) {
 
 #[cfg(test)]
 mod card_tests {
-    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs};
+    use super::{CardSpan, PIECE, card_hashed_of, card_piece_of, card_span_of, joined, joined_piece_runs, push_piece_run};
+
+    #[test]
+    fn sorted_uploads_hash_each_touched_piece_once_even_for_unaligned_buffers() {
+        let mut actual = Vec::new();
+        for start in [0, 1, PIECE / 2, PIECE - 1, 3 * PIECE + 17] {
+            actual.clear();
+            let spans = joined(vec![
+                (6 * PIECE, 6 * PIECE + 1),
+                (8, 16), (1, 2), (4, 5), (8, 12), (16, 20),
+                (PIECE - 1, PIECE + 1), (2 * PIECE, 3 * PIECE + 1),
+            ]);
+            let runs: Vec<_> = spans.into_iter().map(|(a, b)| card_span_of(start, a, b)).collect();
+            for &run in &runs {
+                push_piece_run(&mut actual, run);
+            }
+            let dispatch = |s: &CardSpan| (s.first, s.pieces, s.skew, s.to);
+            assert!(actual.iter().map(dispatch).eq(joined_piece_runs(runs).iter().map(dispatch)));
+        }
+    }
 
     /// Joined runs hold every piece of the runs given, once, and no other.
     #[test]
@@ -1348,27 +1395,54 @@ mod relay_tests {
 }
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static POOL: Mutex<SnapshotPool> = Mutex::new(SnapshotPool { buffers: Vec::new(), bytes: 0 });
+
+#[derive(Default)]
+struct SnapshotPool {
+    // Largest first. Insertion and removal move Vec headers, never snapshot
+    // bytes. Keep the total too, so a return need not sort or sum the pool.
+    buffers: Vec<Vec<u8>>,
+    bytes: usize,
+}
+
+impl SnapshotPool {
+    fn take(&mut self, n: usize) -> Option<Vec<u8>> {
+        // The last buffer large enough is the smallest fit. If even that
+        // one is too large, none meets the upper bound.
+        let i = self.buffers.partition_point(|v| v.capacity() >= n).checked_sub(1)?;
+        let capacity = self.buffers[i].capacity();
+        if capacity > n.saturating_mul(4).max(1 << 20) {
+            return None;
+        }
+        self.bytes -= capacity;
+        let mut v = self.buffers.remove(i);
+        v.clear();
+        Some(v)
+    }
+
+    fn put(&mut self, buffer: Vec<u8>, count: usize, limit: usize) -> Vec<Vec<u8>> {
+        let capacity = buffer.capacity();
+        let i = self.buffers.partition_point(|v| v.capacity() >= capacity);
+        self.buffers.insert(i, buffer);
+        self.bytes += capacity;
+        // Keep the largest prefix within both limits, allowing the largest
+        // buffer alone to exceed the byte limit unless pooling is disabled.
+        let mut kept = self.buffers.len();
+        while kept > count || (kept > 1 && self.bytes > limit) {
+            kept -= 1;
+            self.bytes -= self.buffers[kept].capacity();
+        }
+        self.buffers.split_off(kept)
+    }
+}
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in run 24).
 fn pooled(n: usize) -> Vec<u8> {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
-    v.clear();
-    v
+    let reused = POOL.lock().unwrap_or_else(|e| e.into_inner()).take(n);
+    reused.unwrap_or_else(|| Vec::with_capacity(n))
 }
 
 /// How many snapshot buffers are kept (`VICTORY_SNAPSHOT_POOL`; `8`: as
@@ -1390,21 +1464,50 @@ fn snapshots_kept() -> usize {
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
     const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
-            break;
-        }
-        kept += 1;
-    }
+    let gone = POOL.lock().unwrap_or_else(|e| e.into_inner()).put(v, snapshots_kept(), KEPT);
     // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
-    drop(pool);
     drop(gone);
+}
+
+#[cfg(test)]
+mod snapshot_pool_tests {
+    use super::SnapshotPool;
+
+    #[test]
+    fn interleaved_returns_and_takes_match_sort_and_scan() {
+        for count in [0, 1, 3, 8] {
+            let mut pool = SnapshotPool::default();
+            let mut sizes = Vec::new();
+            for (len, ask) in [
+                (8, 9), (16, 20), (8, 17), (4, 6), (10, 9), (24, 25), (40, 41), (8, 1), (0, 0),
+            ] {
+                let buffer = vec![1u8; len];
+                sizes.push(buffer.capacity());
+                sizes.sort_by_key(|&n| std::cmp::Reverse(n));
+                sizes.truncate(count);
+                while sizes.len() > 1 && sizes.iter().sum::<usize>() > 32 {
+                    sizes.pop();
+                }
+                drop(pool.put(buffer, count, 32));
+                let expected = sizes.iter().rposition(|&n| n >= ask).map(|i| sizes.remove(i));
+                let got = pool.take(ask);
+                assert_eq!(got.as_ref().map(Vec::capacity), expected);
+                assert!(got.is_none_or(|v| v.is_empty()));
+                assert_eq!(pool.buffers.iter().map(Vec::capacity).collect::<Vec<_>>(), sizes);
+                assert_eq!(pool.bytes, sizes.iter().sum::<usize>());
+            }
+        }
+    }
+
+    #[test]
+    fn a_too_large_buffer_is_saved_for_a_better_fit() {
+        let mut pool = SnapshotPool::default();
+        drop(pool.put(Vec::with_capacity(2 << 20), 1, 1 << 20));
+        assert!(pool.take(4096).is_none());
+        assert!(pool.take((512 << 10) - 1).is_none());
+        assert!(pool.take(512 << 10).is_some());
+        assert_eq!(pool.bytes, 0);
+    }
 }
 
 const NOT_WATCHED: u8 = 2;
@@ -2955,7 +3058,7 @@ pub(crate) fn memory() -> [u64; 6] {
     };
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
+        (pool.buffers.len() as u64, pool.bytes as u64)
     };
     [
         LIVE[0].load(Ordering::Relaxed),
@@ -3070,6 +3173,7 @@ impl Shadow {
             ranged: Mutex::default(),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
+            ever_pending: Default::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
             merging: RwLock::default(),
@@ -3167,6 +3271,9 @@ impl Shadow {
         }
         let range = (address, address + len);
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.is_empty() && !self.ever_pending.load(Ordering::Relaxed) {
+            self.ever_pending.store(true, Ordering::Release);
+        }
         // With the copy-back on its own thread: counted for this submission
         // (once), whether or not an earlier one still holds the range.
         if relay() {
@@ -3548,6 +3655,15 @@ impl Shadow {
         }
     }
 
+    /// Negative filter for the submitting thread and its refresh workers.
+    /// The submission lock orders declarations; a landing may take ranges
+    /// away concurrently but cannot add any. A positive result always
+    /// requires the original range check under the mutex.
+    #[inline]
+    pub(crate) fn ever_pending(&self) -> bool {
+        self.ever_pending.load(Ordering::Acquire)
+    }
+
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
@@ -3858,7 +3974,9 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if (!crate::opt_in!("VICTORY_SPARSE_PENDING") || self.ever_pending())
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        {
             return false;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
@@ -4691,14 +4809,14 @@ impl Shadow {
 }
 
 #[cfg(test)]
-mod land_tests {
+pub(crate) mod land_tests {
     use super::{Card, PIECE, Shadow};
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
     /// A copy in the card's memory of title memory at `title` (its card side
     /// is never looked at here), all bytes 0 on the CPU's side.
-    fn copy_of(title: usize, len: usize) -> Option<Shadow> {
+    pub(crate) fn copy_of(title: usize, len: usize) -> Option<Shadow> {
         let (buffer, data) = crate::host::host()?.shared_buffer(len as u64)?;
         // SAFETY: the mapping, `len` bytes.
         unsafe { std::ptr::write_bytes(data, 0, len) };
@@ -4803,6 +4921,28 @@ mod land_tests {
         }
     }
 
+    #[test]
+    fn sparse_pending_includes_picked_writes_and_survives_retirement() {
+        let bytes = [0u8; 4096];
+        let start = bytes.as_ptr() as usize;
+        let Some(shadow) = copy_of(start, bytes.len()) else { return };
+        assert!(!shadow.ever_pending());
+        assert!(!shadow.writes_pending());
+        // Simulate a heap-picked range rather than a GpuWrite list step.
+        // The separate gpu_writes() flag must not be needed or mutated.
+        for (from, n) in [(0, 32), (512, 64)] {
+            shadow.writing(start + from, n);
+            shadow.writing(start + from, n);
+            assert!(!shadow.written());
+            assert!(shadow.ever_pending());
+            assert!(shadow.writes_pending_in(start + from, start + from + 1));
+            assert!(!shadow.writes_pending_in(start + from + n, start + from + n + 1));
+            shadow.copy_back_done(&[(start + from, start + from + n)]);
+            assert!(!shadow.writes_pending());
+            assert!(shadow.ever_pending());
+        }
+    }
+
     /// Landings of one copy on several threads, the title writing dwords of
     /// the same blocks, and the title's bytes put into the CPU's side under
     /// the shaders' writes ([`Shadow::merge_under_writes`]), all at once. The
@@ -4817,6 +4957,7 @@ mod land_tests {
         let Some(shadow) = copy_of(title, LEN) else {
             return; // no host GPU
         };
+        shadow.ever_pending.store(true, Ordering::Release);
         shadow.pending.lock().unwrap().push((title, title + LEN));
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.

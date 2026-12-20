@@ -964,6 +964,8 @@ struct Waiting {
 #[derive(Default)]
 pub(crate) struct TextureQueue {
     slots: std::collections::BTreeMap<u32, Waiting>,
+    /// Fixed at heap creation so the policy cannot change mid-retry.
+    reset_partial_checks: bool,
     /// Only queue writers change these bits, under the same mutex as
     /// `slots`. Publish before inserting and clear after removing. A
     /// racing reader seeing a set bit always checks the map under lock.
@@ -973,11 +975,92 @@ pub(crate) struct TextureQueue {
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
     held: std::collections::BTreeMap<u32, u64>,
+    /// Recently sampled character textures, by exact queue generation and
+    /// last frame. At most 16 per heap. No descriptor or resource is held.
+    ped: Vec<(SlotWrite, u64)>,
+    /// One short-lived detail hint, always behind the ordinary ped hints.
+    cloth: Option<(SlotWrite, u64)>,
+}
+
+/// The working set of one pass. Writes are unique generation numbers.
+/// Copy only (slot, generation) while holding the queue lock. As before,
+/// the consumer checks the generation before completing any upload.
+type SlotWrite = (u32, u64);
+
+#[derive(Default)]
+struct Due {
+    again: Vec<SlotWrite>,
+    fresh: Vec<SlotWrite>,
+    census: [u64; 5],
+}
+
+impl Due {
+    /// Select the newest `front` and oldest `back` without sorting the
+    /// middle of a long backlog. The two sorted ends never overlap.
+    fn edges(items: &mut [SlotWrite], front: usize, back: usize) {
+        use std::cmp::Reverse;
+        if front + back == 0 {
+            return;
+        }
+        let newest = |&(_, write): &SlotWrite| Reverse(write);
+        if front + back >= items.len() {
+            items.sort_unstable_by_key(newest);
+            return;
+        }
+        if front > 0 {
+            let (a, _, _) = items.select_nth_unstable_by_key(front, newest);
+            a.sort_unstable_by_key(newest);
+        }
+        if back > 0 {
+            let rest = &mut items[front..];
+            let split = rest.len() - back;
+            rest.select_nth_unstable_by_key(split, newest);
+            rest[split..].sort_unstable_by_key(newest);
+        }
+    }
+
+    /// By default retries keep their priority. If requested, serve a new
+    /// view between retries, starting with a new one. The per-class order
+    /// stays the same and both classes can use all remaining capacity.
+    /// Inspired by the fresh-view priority in n-romanovich/NVIctory 5add7358.
+    fn ordered(mut self, max: usize, interleave: bool) -> Vec<SlotWrite> {
+        let len = max.min(self.again.len() + self.fresh.len());
+        let reserved = if interleave { self.fresh.len().min(len.div_ceil(2)) } else { 0 };
+        let retry = self.again.len().min(len - reserved);
+        let new = len - retry;
+        Self::edges(&mut self.again, retry, 0);
+        self.again.truncate(retry);
+        if new == 0 {
+            return self.again;
+        }
+        Self::edges(&mut self.fresh, new.div_ceil(2), new / 2);
+        let mut views = self.fresh.into_iter();
+        let mut take = |i: usize| {
+            if i.is_multiple_of(2) { views.next().unwrap() } else { views.next_back().unwrap() }
+        };
+        if !interleave || retry == 0 {
+            self.again.reserve(new);
+            self.again.extend((0..new).map(take));
+            return self.again;
+        }
+        let mut output = Vec::with_capacity(len);
+        let mut retries = self.again.into_iter();
+        for i in 0..new {
+            output.push(take(i));
+            if let Some(slot) = retries.next() {
+                output.push(slot);
+            }
+        }
+        output.extend(retries);
+        output
+    }
 }
 
 impl TextureQueue {
     fn with_membership(count: Option<usize>) -> Self {
         Self {
+            reset_partial_checks: std::env::var_os("VICTORY_PARTIAL_RECHECK_RESET")
+                .is_some_and(|v| v == "1"),
             membership: count.map(|n| std::sync::Arc::new(Slots::new(n))),
             ..Self::default()
         }
@@ -1014,6 +1097,91 @@ impl TextureQueue {
         true
     }
 
+    /// Remember pending writes even when a full card has postponed them.
+    /// Never enqueue, reschedule or touch a descriptor on the draw thread.
+    fn note_ped(&mut self, frame: u64, indices: &[u32]) {
+        self.ped.retain(|&(_, seen)| frame.saturating_sub(seen) <= 4);
+        for &index in indices {
+            let Some(w) = self.slots.get(&index) else { continue };
+            if w.checked.2 != 0 || w.mapped != 0 || w.looks != 0 {
+                continue;
+            }
+            self.ped.retain(|&((i, _), _)| i != index);
+            if self.ped.len() == 16 {
+                self.ped.remove(0);
+            }
+            self.ped.push(((index, w.write), frame));
+        }
+    }
+
+    /// A hold for card space can end now. All other delays remain binding.
+    fn ped_write(&self, frame: u64, index: u32) -> Option<SlotWrite> {
+        let w = self.slots.get(&index)?;
+        (w.checked.2 == 0 && w.mapped == 0 && w.looks == 0
+            && (w.due <= frame || self.held.get(&index) == Some(&w.write)))
+            .then_some((index, w.write))
+    }
+
+    fn cloth_candidate(&self, frame: u64, pairs: [[u32; 2]; 2]) -> Option<SlotWrite> {
+        pairs.into_iter().find_map(|[_, index]| self.ped_write(frame, index))
+    }
+
+    /// Called under the same queue lock as gather_due, only with room.
+    fn ped_front(&self, frame: u64, max: usize) -> Vec<SlotWrite> {
+        let mut front: Vec<_> = self.ped.iter().rev().filter_map(|&(slot, seen)| {
+            (frame.saturating_sub(seen) <= 4 && self.ped_write(frame, slot.0) == Some(slot))
+                .then_some(slot)
+        }).take(max).collect();
+        // Preserve the 16-hint limit and leave space for normal work.
+        if let Some((slot, seen)) = self.cloth
+            && front.len() < 16 && max.saturating_sub(front.len()) >= 2
+            && frame.saturating_sub(seen) <= 1 && !front.contains(&slot)
+            && self.ped_write(frame, slot.0) == Some(slot)
+        {
+            front.push(slot);
+        }
+        front
+    }
+
+    /// Pull even a write beyond the ordinary cutoff to the front. Keep
+    /// the usual retry/fresh order for the rest and the same pass ceiling.
+    fn promote_ped(due: &mut Vec<SlotWrite>, front: Vec<SlotWrite>, max: usize) -> usize {
+        let n = front.len();
+        if n != 0 {
+            due.retain(|entry| !front.contains(entry));
+            due.truncate(max - n);
+            due.extend(front);
+            due.rotate_right(n);
+        }
+        n
+    }
+
+    /// Gather the queue counts and the eligible writes in a single traversal.
+    /// A census-only request (max == 0) does not allocate.
+    fn gather_due(&self, frame: u64, max: usize) -> Due {
+        let mut out = Due::default();
+        out.census[0] = self.slots.len() as u64;
+        for (&index, w) in &self.slots {
+            if w.mapped > 0 {
+                out.census[3] += 1;
+            } else if w.looks > 0 {
+                out.census[2] += 1;
+            }
+            if w.due > frame {
+                continue;
+            }
+            out.census[1] += 1;
+            out.census[4] = out.census[4].max(frame.saturating_sub(w.written));
+            if max != 0 {
+                let target = if w.looks > 0 || w.mapped > 0 { &mut out.again } else { &mut out.fresh };
+                target.push((index, w.write));
+            }
+        }
+        out
+    }
+
+    // Pre-optimization order and counts, used as independent test oracles.
+    #[cfg(test)]
     /// Up to `max` slots due at `frame`, each with its write number, in
     /// the order to serve them:
     /// - first the ones looked at before (their memory was not mapped, or
@@ -1111,10 +1279,19 @@ impl TextureQueue {
 
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
-    fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
-        if let Some(w) = self.reschedule(index, write) {
-            (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+    /// Returns whether that write still carried a prior whole-upload check.
+    fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) -> bool {
+        let reset = self.reset_partial_checks;
+        let Some(w) = self.reschedule(index, write) else { return false };
+        let was_checked = w.checked.2 != 0;
+        (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
+        if reset && was_checked {
+            // A -> partial B -> A can pass A's old fingerprint while B
+            // is still on the card. Also let queued() find it for a bake.
+            // Same invariant as NVIctory 07638822 and Ochin eac259e2.
+            w.checked = Default::default();
         }
+        was_checked
     }
 
     /// Slot `index` was uploaded whole from memory `at` (address, bytes)
@@ -1131,7 +1308,7 @@ impl TextureQueue {
 
     /// Of the slots `indices`, the ones that wait for their upload, due or
     /// not and held or not, each with its write number as
-    /// [`TextureQueue::due`] hands it out: for a pass that has to bring
+    /// [`Due::ordered`] hands it out: for a pass that has to bring
     /// those very slots up to date now (`crate::draw::State::bake_sources_pass`).
     /// Not the ones uploaded whole that wait for another look.
     fn queued(&self, indices: &[u32]) -> Vec<(u32, u64)> {
@@ -1178,6 +1355,7 @@ impl TextureQueue {
         self.slots.get(&index).map_or(0, |w| w.mapped)
     }
 
+    #[cfg(test)]
     /// For the frame line: slots in the queue; of them due at `frame`;
     /// waiting for their memory (looked at, never uploaded); uploaded in
     /// part; and the frames the oldest due one has waited since its write.
@@ -1195,6 +1373,44 @@ impl TextureQueue {
             }
         }
         c
+    }
+}
+
+// Only a full single-slice BC1_UNORM placed 2D SRV of the observed size.
+// This must not create a resource or request a mip just to identify it.
+fn cloth_view(view: &View, side: u32, levels: u32) -> bool {
+    let View::Placed(false, r, d) = view else { return false };
+    r[0] == 3 && r[4..10] == [side, 0, side, (levels << 16) | 1, 71, 1]
+        && r[10] == 0 && d[0] == 71 && d[1] == 4 && d[4] == 0 && d[5] == levels
+        && (d[10] != 0 || d[11] != 0)
+}
+
+fn cloth_slot(heap: &super::Heap, index: u32, side: u32, levels: u32) -> bool {
+    if heap.start == 0 || index >= heap.desc.count || heap.desc.kind != super::VIEWS_KIND {
+        return false;
+    }
+    let Some(step) = super::increment(heap.desc.kind) else { return false };
+    let Some(handle) = heap.start.checked_add(u64::from(index) * u64::from(step)) else { return false };
+    let mut bytes = [0; 12];
+    if handle.checked_add(12).is_none()
+        || !crate::host::read_into(handle as *const u8, &mut bytes)
+    {
+        return false;
+    }
+    let [tag, entry, generation]: [u32; 3] = std::array::from_fn(|i| {
+        u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+    });
+    if tag != VIEW_TAG {
+        return false;
+    }
+    let Ok(views) = super::VIEWS.try_read() else { return false };
+    match generation >> super::KIND_SHIFT {
+        super::PLACED => views.placed_of(entry, generation)
+            .is_some_and(|v| cloth_view(&v, side, levels)),
+        0 => views.list.get(entry as usize).is_some_and(|(v, current)| {
+            *current == generation && cloth_view(v, side, levels)
+        }),
+        _ => false,
     }
 }
 
@@ -1877,11 +2093,64 @@ impl HostHeap {
 
     /// Up to `max` title slots whose texture view is due at `frame`, each
     /// with its write number, in the order to serve them
-    /// ([`TextureQueue::due`]), and the queue's counts
-    /// ([`TextureQueue::census`]).
+    /// ([`Due::ordered`]), and counts of total, due, unmapped, partially
+    /// uploaded and the age of the oldest due write in frames.
     pub(crate) fn texture_slots_due(&self, frame: u64, max: usize) -> (Vec<(u32, u64)>, [u64; 5]) {
-        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
-        (if max == 0 { Vec::new() } else { textures.due(frame, max) }, textures.census(frame))
+        let (due, counts, _) = self.texture_slots_for_pass(frame, max, false);
+        (due, counts)
+    }
+
+    pub(crate) fn note_ped(&self, indices: &[u32]) {
+        let mut queue = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        queue.note_ped(crate::frame::current(), indices);
+    }
+
+    /// Best effort only. Never hold the queue while reading title memory
+    /// or the shape table. A replacement during validation loses its hint.
+    pub(crate) fn try_note_cloth(&self, heap: &super::Heap, pairs: [[u32; 2]; 2]) {
+        let frame = crate::frame::current();
+        let slot = {
+            let Ok(q) = self.textures.try_lock() else { return };
+            if q.cloth.is_some_and(|(_, seen)| seen >= frame) {
+                return;
+            }
+            let Some(slot) = q.cloth_candidate(frame, pairs) else { return };
+            slot
+        };
+        for [base, detail] in pairs {
+            if !cloth_slot(heap, base, 128, 6) || !cloth_slot(heap, detail, 256, 7) {
+                return;
+            }
+        }
+        if let Ok(mut q) = self.textures.try_lock()
+            && q.cloth.is_none_or(|(_, seen)| seen < frame)
+            && q.cloth_candidate(frame, pairs) == Some(slot)
+        {
+            q.cloth = Some((slot, frame));
+            drop(q);
+            #[cfg(feature = "diagnostics")]
+            {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static HINTS: AtomicU64 = AtomicU64::new(0);
+                let n = HINTS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                if n <= 16 || n.is_power_of_two() {
+                    tracing::info!(frame, index = slot.0, write = slot.1, n, "cloth detail hint accepted");
+                }
+            }
+        }
+    }
+
+    /// Last result: how many leading entries are current character textures.
+    pub(crate) fn texture_slots_for_pass(&self, frame: u64, max: usize, ped: bool) -> (Vec<SlotWrite>, [u64; 5], usize) {
+        let (pending, front) = {
+            let queue = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            let front = if ped { queue.ped_front(frame, max) } else { Vec::new() };
+            (queue.gather_due(frame, max), front)
+        };
+        let counts = pending.census;
+        let mut due = pending.ordered(max, crate::opt_in!("VICTORY_TEXTURE_FRONT"));
+        let n = TextureQueue::promote_ped(&mut due, front, max);
+        (due, counts, n)
     }
 
     /// See [`TextureQueue::requeue`].
@@ -1923,7 +2192,20 @@ impl HostHeap {
     pub(crate) fn texture_slot_done(&self, index: u32, write: u64, again: Option<(u64, u64)>) {
         let mut textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
         match again {
-            Some((frame, mapped)) => textures.partly(index, write, frame, mapped),
+            Some((frame, mapped)) => {
+                let _was_checked = textures.partly(index, write, frame, mapped);
+                #[cfg(feature = "diagnostics")]
+                if _was_checked {
+                    let reset = textures.reset_partial_checks;
+                    drop(textures);
+                    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+                    static TRANSITIONS: AtomicU64 = AtomicU64::new(0);
+                    let count = TRANSITIONS.fetch_add(1, Relaxed) + 1;
+                    if count <= 8 || count.is_power_of_two() {
+                        tracing::info!(count, index, mapped, due = frame, reset, "partial texture after whole upload");
+                    }
+                }
+            }
             None => textures.done(index, write),
         }
     }
@@ -3970,6 +4252,29 @@ fn twin_window(format: DXGI_FORMAT, first: u64, count: u32, stride: u32, raw: bo
     Some((from / 4, dwords, (start - from) as u32))
 }
 
+/// Only a misaligned twin in our own staging slot needs the buffer's GPU
+/// address. Keep the descriptor creation and the fallback to null unchanged.
+fn adjust_raw_twin(
+    twin: D3D12_CPU_DESCRIPTOR_HANDLE,
+    buffer: &ID3D12Resource,
+    first: u64,
+    count: u32,
+    by: u32,
+) {
+    if by == 0 {
+        return;
+    }
+    if staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) {
+        // SAFETY: the caller still holds the buffer used to make this twin.
+        let start = unsafe { buffer.GetGPUVirtualAddress() } + first * 4;
+        if move_raw(twin, start, count.saturating_mul(4), by) {
+            return;
+        }
+    }
+    TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    null_buffer_view(twin);
+}
+
 fn buffer_srv(
     address: u64,
     len: u64,
@@ -4005,10 +4310,11 @@ fn buffer_srv(
             Flags: D3D12_BUFFER_SRV_FLAG_RAW,
         };
     }
-    let element = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     if window.is_none() {
+        // No raw conversion: rebasing FirstElement did not change the unit.
+        let element = unit;
         if element == 0 || offset % element != 0 {
             once!(
                 offset,
@@ -4056,15 +4362,11 @@ fn buffer_srv(
                 Flags: D3D12_BUFFER_SRV_FLAG_RAW,
             };
             // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
+            unsafe {
                 host.device
                     .CreateShaderResourceView(&shadow.buffer, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
             }
+            adjust_raw_twin(twin, &shadow.buffer, first, count, by);
         } else {
             null_buffer_view(twin);
         }
@@ -4107,21 +4409,15 @@ fn buffer_uav(
         (shadow, address) = (home, start);
         own.FirstElement = 0;
     }
-    // SAFETY: a live buffer.
-    let flags = unsafe { shadow.buffer.GetDesc() }.Flags;
-    if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
+    // SAFETY: the final backing buffer was selected above. Its flags and
+    // width belong to that same live resource, even for an unaligned view.
+    let shape = unsafe { shadow.buffer.GetDesc() };
+    if shape.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         once!("unordered access to a buffer whose host copy shaders cannot write");
         return None;
     }
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
-    let element = if buffer.StructureByteStride > 0 {
-        u64::from(buffer.StructureByteStride)
-    } else if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
-        4
-    } else {
-        crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
-    };
     let offset = shadow.offset(address);
     // A structured view as a raw view of the same bytes (see `raw_window`).
     let window = (desc.Format == DXGI_FORMAT_UNKNOWN)
@@ -4133,6 +4429,7 @@ fn buffer_uav(
         buffer.StructureByteStride = 0;
         buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     } else {
+        let element = unit;
         if element == 0 || offset % element != 0 {
             once!(offset, element, "unordered buffer view not on an element of its host copy");
             return None;
@@ -4147,8 +4444,7 @@ fn buffer_uav(
         // refused by `buffer_view_ok` and left null, runs 15 and 16.)
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
     }
-    // SAFETY: a live buffer.
-    let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    let width = shape.Width;
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -4180,15 +4476,11 @@ fn buffer_uav(
                 Flags: D3D12_BUFFER_UAV_FLAG_RAW,
             };
             // SAFETY: a live buffer and a slot of our heap.
-            let start = unsafe {
+            unsafe {
                 host.device
                     .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), twin);
-                shadow.buffer.GetGPUVirtualAddress() + first * 4
-            };
-            if by > 0 && !(staged(false, 1).is_some_and(|s| s.ptr == twin.ptr) && move_raw(twin, start, count.saturating_mul(4), by)) {
-                TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                null_buffer_view(twin);
             }
+            adjust_raw_twin(twin, &shadow.buffer, first, count, by);
         } else {
             null_buffer_view(twin);
         }
@@ -4197,17 +4489,15 @@ fn buffer_uav(
 }
 
 /// Whether the host can make a shader (or unordered access) view of
-/// `texture` in `format` (none: the texture's own). The console allows any
+/// a resource described by `d` in `format` (none: its own). The console allows any
 /// view; the host refuses (and removes the device for) views without the
 /// resource's permission, of typed depth, and in another format than a
 /// typed resource's. A view of a typed texture in another format of its
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
+fn fits(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
-    // SAFETY: a live resource.
-    let d = unsafe { texture.GetDesc() };
     let allowed = if unordered {
         d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
     } else {
@@ -4260,8 +4550,20 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     true
 }
 
+/// Keep the chosen resource, its description and the view together. A
+/// rejected stencil twin must not supply the shape of the depth twin.
+fn try_twin_uav<'a>(
+    twin: &'a ID3D12Resource,
+    desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
+) -> Option<(&'a ID3D12Resource, D3D12_RESOURCE_DESC, D3D12_UNORDERED_ACCESS_VIEW_DESC)> {
+    // SAFETY: a live twin of the depth texture.
+    let shape = unsafe { twin.GetDesc() };
+    let view = twin_uav(&shape, desc)?;
+    Some((twin, shape, view))
+}
+
 /// The title's unordered access view of a depth texture, as a view of the
-/// texture's colour twin `twin` ([`crate::resource::Twin`]): the same mip
+/// texture's colour twin ([`crate::resource::Twin`]): the same mip
 /// and slices, in the colour format of the twin's family for a depth or
 /// typeless format (R16_UNORM for 16-bit depth, R32_FLOAT for 32-bit; the
 /// bits are the same). Without a description: mip 0 of every slice.
@@ -4272,11 +4574,9 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
 /// in the format of the depth plane of a depth-stencil format (21, 46)
 /// takes the twin's colour format too.
 fn twin_uav(
-    twin: &ID3D12Resource,
+    d: &D3D12_RESOURCE_DESC,
     desc: Option<&D3D12_UNORDERED_ACCESS_VIEW_DESC>,
 ) -> Option<D3D12_UNORDERED_ACCESS_VIEW_DESC> {
-    // SAFETY: a live resource.
-    let d = unsafe { twin.GetDesc() };
     let mut desc = desc.cloned().unwrap_or_else(|| {
         let mut all = D3D12_UNORDERED_ACCESS_VIEW_DESC {
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
@@ -4441,6 +4741,10 @@ fn make_twinned(
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
                 let texture = &copy.texture;
+                // SAFETY: copy holds this texture for the entire call.
+                // Reuse its immutable description only for this view.
+                // Residency and the first visible mip are still queried below.
+                let shape = unsafe { texture.GetDesc() };
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
                 // pad, then first level, levels, plane): each distinct one
@@ -4449,8 +4753,7 @@ fn make_twinned(
                 // "inside a room" bit from it).
                 #[cfg(feature = "diagnostics")]
                 {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() }.Format.0;
+                    let own = shape.Format.0;
                     if matches!(own, 19..=22 | 44..=47) {
                         static SEEN: Mutex<Vec<(i32, Option<[u32; 10]>)>> = Mutex::new(Vec::new());
                         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
@@ -4466,7 +4769,7 @@ fn make_twinned(
                     }
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
-                if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                if !fits(&shape, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
                 // Levels on demand (`crate::tiles`): a texture made level by
@@ -4477,11 +4780,9 @@ fn make_twinned(
                 if let Some(first) = crate::resource::first_shown(resource)
                     && first > 0
                 {
-                    // SAFETY: a live resource.
-                    let own = unsafe { texture.GetDesc() };
                     // The texture's own view (the title gave none): all of it.
                     let whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                        Format: own.Format,
+                        Format: shape.Format,
                         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
                         Shader4ComponentMapping: 5768,
                         Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
@@ -4493,7 +4794,7 @@ fn make_twinned(
                             },
                         },
                     };
-                    crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
+                    crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(shape.MipLevels));
                 }
                 if copy.base > 0
                     && let Some(desc) = &mut desc
@@ -4501,7 +4802,7 @@ fn make_twinned(
                     from_base(desc, copy.base);
                     // The title may request more levels than remain after
                     // the host copy was shortened. D3D12 rejects that view.
-                    clamp_view_mips(desc, u32::from(unsafe { texture.GetDesc() }.MipLevels));
+                    clamp_view_mips(desc, u32::from(shape.MipLevels));
                 }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
@@ -4547,21 +4848,22 @@ fn make_twinned(
             // A depth texture's unordered access is its colour twin's: the
             // host gives a depth texture none.
             let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
+                .and_then(|twin| try_twin_uav(twin, desc.as_ref()))
                 // A view of the depth plane of a texture with a stencil
                 // plane: of that plane's own twin.
                 .or_else(|| {
                     let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
+                    try_twin_uav(twin, desc.as_ref())
                 });
-            let texture = match twin {
-                Some((twin, view)) => {
+            let (texture, shape) = match twin {
+                Some((twin, shape, view)) => {
                     desc = Some(view);
-                    twin
+                    (twin, shape)
                 }
-                None => texture,
+                // SAFETY: no twin matched, so this is the live original.
+                None => (texture, unsafe { texture.GetDesc() }),
             };
-            if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+            if !fits(&shape, desc.as_mut().map(|d| &mut d.Format), true) {
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
@@ -5152,6 +5454,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn view_shape_checks_each_typed_or_typeless_allocation_independently() {
+        let mut shape = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT(28),
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut format = DXGI_FORMAT(29);
+        assert!(fits(&shape, Some(&mut format), false));
+        assert_eq!(format.0, 28);
+        shape.Format = DXGI_FORMAT(27);
+        format = DXGI_FORMAT(29);
+        assert!(fits(&shape, Some(&mut format), false));
+        assert_eq!(format.0, 29);
+        assert!(fits(&shape, Some(&mut format), true));
+        assert_eq!(format.0, 28);
+        assert!(!fits(&shape, None, false));
+    }
+
+    #[test]
+    fn view_shape_stencil_rejection_keeps_the_depth_twin_eligible() {
+        let mut shape = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT(60),
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            DepthOrArraySize: 1,
+            ..Default::default()
+        };
+        let mut view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        assert!(twin_uav(&shape, Some(&view)).is_none());
+        shape.Format = DXGI_FORMAT(39);
+        let mut depth = twin_uav(&shape, Some(&view)).unwrap();
+        assert!(fits(&shape, Some(&mut depth.Format), true));
+        assert_eq!(depth.Format.0, 41);
+
+        shape.Format = DXGI_FORMAT(60);
+        view.Anonymous.Texture2D = D3D12_TEX2D_UAV { MipSlice: 2, PlaneSlice: 1 };
+        let mut stencil = twin_uav(&shape, Some(&view)).unwrap();
+        assert!(fits(&shape, Some(&mut stencil.Format), true));
+        assert_eq!(stencil.Format.0, 62);
+        // SAFETY: the explicit 2D view above keeps its dimension.
+        let plane = unsafe { stencil.Anonymous.Texture2D };
+        assert_eq!((plane.MipSlice, plane.PlaneSlice), (2, 0));
+    }
+
+    #[test]
     fn shortened_view_mip_range_fits_the_host_texture() {
         let mut desc = srv_desc(&[98, 4, 5768, 0, 4, 5, 0, 0, 0, 0]);
         from_base(&mut desc, 1);
@@ -5678,11 +6027,166 @@ mod tests {
         assert_eq!(tracked.membership.unwrap().all(|_| true), [3, 63, 64]);
     }
 
+    #[test]
+    fn texture_picking_preserves_global_order_and_sees_each_write_once() {
+        for total in [0, 1, 3, 16, 53, 257, 5013] {
+            let mut queue = TextureQueue::default();
+            for i in 0..total {
+                let slot = (i * 17) % 8191;
+                queue.written(slot, u64::from(i % 43), u64::from(i % 7), false);
+                if i % 4 == 1 {
+                    queue.later(slot, queue.writes, 2, 8);
+                } else if i % 4 == 2 {
+                    queue.partly(slot, queue.writes, 2, 3);
+                } else if i % 17 == 0 {
+                    queue.written(slot, 9, 3, false);
+                }
+            }
+            for frame in [0, 2, 4, 9, u64::MAX] {
+                let all = queue.due(frame, usize::MAX);
+                for limit in [0, 1, 2, 3, 4, 11, 64, 127, 256, 4096, usize::MAX] {
+                    let pending = queue.gather_due(frame, limit);
+                    assert_eq!(pending.census, queue.census(frame));
+                    let n = limit.min(all.len());
+                    assert_eq!(pending.ordered(limit, false), all[..n]);
+                    let mixed = queue.gather_due(frame, limit).ordered(limit, true);
+                    assert_eq!(mixed.len(), n);
+                    let mut unique = std::collections::HashSet::new();
+                    for &(slot, write) in &mixed {
+                        let w = &queue.slots[&slot];
+                        assert!(unique.insert(slot) && w.write == write && w.due <= frame);
+                    }
+                    if n == all.len() {
+                        assert!(all.iter().all(|&(slot, _)| unique.contains(&slot)));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_views_and_retries_get_a_turn_under_pressure() {
+        let due = || Due {
+            again: vec![(6, 6), (2, 2), (7, 7), (4, 4)],
+            fresh: vec![(1, 1), (3, 3), (5, 5)],
+            ..Default::default()
+        };
+        for n in 0..=7 {
+            let ids = |v: Vec<SlotWrite>| v.into_iter().map(|x| x.0).collect::<Vec<_>>();
+            assert_eq!(ids(due().ordered(n, false)), [7, 6, 4, 2, 5, 1, 3][..n]);
+            assert_eq!(ids(due().ordered(n, true)), [5, 7, 1, 6, 3, 4, 2][..n]);
+        }
+    }
+
     /// The queue of textures picked by index serves the slots looked at
     /// before first, then the newest write and the oldest in turns; a
     /// slot whose memory is not there is looked at again after
     /// 1, 2, 4 frames up to the limit; and what the pass reports about a
     /// slot written again meanwhile is dropped.
+    #[test]
+    fn ped_hints_follow_only_pending_writes_and_respect_non_card_delays() {
+        let mut q = TextureQueue::default();
+        for i in 1..=6 {
+            q.insert(i, 10, 10);
+        }
+        q.hold(1, 1, 200);
+        q.hold(2, 2, 201);
+        q.later(3, 3, 10, 4);
+        q.partly(4, 4, 10, 64);
+        q.recheck(5, 5, 10, (8, 4), 12, 1, 9);
+        q.insert(7, 10, 90);
+        let before = q.census(10);
+        q.note_ped(10, &[1, 2, 1, 3, 4, 5, 6, 7, 99]);
+        assert_eq!(q.census(10), before);
+        assert_eq!(q.writes, 7);
+        assert!(q.ped_front(10, 0).is_empty());
+        q.insert(2, 11, 11);
+        q.done(6, 6);
+        assert_eq!(q.ped_front(11, 8), [(1, 1)]);
+        assert_eq!(q.room(11), 1);
+        assert_eq!(q.ped_front(11, 8), [(1, 1)]);
+        assert!(q.ped_front(15, 8).is_empty());
+    }
+
+    #[test]
+    fn cloth_requires_an_exact_placed_full_bc1_srv() {
+        let mut r = [0; 14];
+        r[0] = 3;
+        r[4..10].copy_from_slice(&[256, 0, 256, (7 << 16) | 1, 71, 1]);
+        let mut d = [0; 16];
+        d[0] = 71;
+        d[1] = 4;
+        d[5] = 7;
+        d[10] = 4096;
+        assert!(cloth_view(&View::Placed(false, r, d), 256, 7));
+        assert!(!cloth_view(&View::Placed(true, r, d), 256, 7));
+        assert!(!cloth_view(&View::Placed(false, r, d), 128, 6));
+        for (word, value) in [(0, 4), (4, 128), (5, 1), (6, 128), (7, 458754), (8, 72), (9, 2)] {
+            let mut bad = r;
+            bad[word] = value;
+            assert!(!cloth_view(&View::Placed(false, bad, d), 256, 7));
+        }
+        for (word, value) in [(0, 72), (1, 5), (4, 1), (5, 6), (10, 0)] {
+            let mut bad = d;
+            bad[word] = value;
+            assert!(!cloth_view(&View::Placed(false, r, bad), 256, 7));
+        }
+    }
+
+    #[test]
+    fn cloth_is_one_lower_priority_hint_and_never_reschedules_writes() {
+        let mut q = TextureQueue::default();
+        for i in 1..=5 {
+            q.insert(i, 10, 10);
+        }
+        q.hold(2, 2, 200);
+        let pairs = [[1, 2], [3, 4]];
+        let census = q.census(10);
+        let slot = q.cloth_candidate(10, pairs).unwrap();
+        assert_eq!(slot, (2, 2));
+        q.cloth = Some((slot, 10));
+        q.note_ped(10, &[5]);
+        assert_eq!(q.ped_front(10, 2), [(5, 5)]);
+        assert_eq!(q.ped_front(11, 3), [(5, 5), (2, 2)]);
+        assert_eq!(q.ped_front(12, 3), [(5, 5)]);
+        assert_eq!(q.census(10), census);
+        assert_eq!(q.writes, 5);
+        q.note_ped(10, &[2]);
+        assert_eq!(q.ped_front(10, 3), [(2, 2), (5, 5)]);
+        q.insert(2, 11, 11);
+        assert_eq!(q.ped_front(11, 3), [(5, 5)]);
+        q.partly(2, 6, 11, 64);
+        assert_eq!(q.cloth_candidate(11, pairs), Some((4, 4)));
+        q.later(4, 4, 11, 4);
+        assert_eq!(q.cloth_candidate(11, pairs), None);
+
+        for i in 7..=22 {
+            q.insert(i, 12, 12);
+            q.note_ped(12, &[i]);
+        }
+        q.cloth = Some(((1, 1), 12));
+        assert_eq!(q.ped_front(12, 4096).len(), 16);
+        assert!(!q.ped_front(12, 4096).contains(&(1, 1)));
+    }
+
+    #[test]
+    fn ped_front_is_bounded_unique_and_preserves_the_ordinary_tail() {
+        let mut q = TextureQueue::default();
+        for i in 1..=40 {
+            q.insert(i, 0, 0);
+            q.note_ped(0, &[i, i]);
+        }
+        assert_eq!(q.ped.len(), 16);
+        assert_eq!(q.ped_front(1, 2), [(40, 40), (39, 39)]);
+        for interleave in [false, true] {
+            let mut due = q.gather_due(1, 4).ordered(4, interleave);
+            assert_eq!(due, [(40, 40), (1, 1), (39, 39), (2, 2)]);
+            let n = TextureQueue::promote_ped(&mut due, vec![(17, 17), (40, 40)], 4);
+            assert_eq!(n, 2);
+            assert_eq!(due, [(17, 17), (40, 40), (1, 1), (39, 39)]);
+        }
+    }
+
     #[test]
     fn the_texture_queue_serves_the_newest_writes_first() {
         let mut q = TextureQueue::default();
@@ -5783,7 +6287,9 @@ mod tests {
         for (index, write) in due {
             match index {
                 1 => q.later(index, write, 4, 8),
-                2 => q.partly(index, write, 8, 4),
+                2 => {
+                    q.partly(index, write, 8, 4);
+                }
                 3 => q.recheck(index, write, 10, (16, 8), 1, 0, 4),
                 _ => q.hold(index, write, 12),
             }
@@ -5797,6 +6303,66 @@ mod tests {
         assert_eq!(due_slots(5), [1, 4].into());
         assert_eq!(due_slots(8), [1, 2, 4].into());
         assert_eq!(due_slots(10), [1, 2, 3, 4].into());
+    }
+
+    #[test]
+    fn partial_recheck_reset_drops_the_old_fingerprint_before_a_bake() {
+        for reset in [false, true] {
+            let mut q = TextureQueue { reset_partial_checks: reset, ..Default::default() };
+            let slot = 7;
+            q.written(slot, 1, 1, false);
+            let write = q.slots[&slot].write;
+            let memory = (0x20000, 176128);
+            q.recheck(slot, write, 5, memory, 0xabcd, 0, 1);
+            assert!(q.queued(&[slot]).is_empty());
+            let previous = q.checked(slot).unwrap();
+            // A periodic check found a change. A partial upload replaced
+            // the whole image, with the same slot and descriptor words.
+            assert!(q.partly(slot, write, 6, 110592));
+            assert_eq!(q.mapped(slot), 110592);
+            assert!(q.due(5, 1).is_empty());
+            assert_eq!(q.due(6, 1), [(slot, write)]);
+            assert_eq!(q.writes, write);
+            if reset {
+                assert_eq!(q.checked(slot), None);
+                assert_eq!(q.queued(&[slot]), [(slot, write)]);
+                // Another partial retry retains its mapping threshold.
+                q.later(slot, write, 6, 8);
+                assert_eq!(q.mapped(slot), 110592);
+                assert_eq!(q.checked(slot), None);
+            } else {
+                assert_eq!(q.checked(slot), Some(previous));
+                assert!(q.queued(&[slot]).is_empty());
+            }
+            // The original bytes return. A fresh whole upload may arm
+            // exactly that same fingerprint again.
+            q.recheck(slot, write, 12, memory, previous.2, 0, 8);
+            assert_eq!(q.mapped(slot), 0);
+            assert_eq!(q.checked(slot), Some((memory.0, memory.1, previous.2, 0, 8)));
+            assert!(q.queued(&[slot]).is_empty());
+        }
+    }
+
+    #[test]
+    fn partial_recheck_reset_preserves_newer_writes_and_card_holds() {
+        let mut q = TextureQueue { reset_partial_checks: true, ..Default::default() };
+        q.written(3, 1, 1, false);
+        let old = q.slots[&3].write;
+        q.written(3, 2, 2, false);
+        let new = q.slots[&3].write;
+        q.recheck(3, new, 6, (4096, 8192), 37, 0, 2);
+        q.hold(3, new, 12);
+        let current = q.slots[&3];
+        assert!(!q.partly(3, old, 3, 4096));
+        assert_eq!(q.slots[&3], current);
+        assert_eq!(q.room(4), 1);
+        assert_eq!(q.due(4, 1), [(3, new)]);
+        assert!(q.partly(3, new, 5, 0));
+        assert_eq!(q.mapped(3), 1);
+        assert!(!q.partly(3, new, 6, 4096));
+        assert_eq!(q.mapped(3), 4096);
+        assert_eq!(q.checked(3), None);
+        assert_eq!(q.queued(&[3]), [(3, new)]);
     }
 
     #[test]

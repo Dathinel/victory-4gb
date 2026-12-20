@@ -1847,6 +1847,27 @@ pub(crate) fn texture_filled() -> u64 {
     KINDS[1].load(std::sync::atomic::Ordering::Relaxed) + crate::tiles::given_total()
 }
 
+// A smaller admission threshold for speculative uploads only. Exact
+// character material requests still use the existing global limit.
+#[cfg(windows)]
+fn reserve_under(limit: Option<u64>, mib: u64) -> Option<u64> {
+    let limit = limit?;
+    let reserve = (mib.min(32) << 20).min(limit / 16);
+    (reserve > 0).then_some(limit - reserve)
+}
+
+#[cfg(windows)]
+pub(crate) fn prefetch_threshold() -> Option<u64> {
+    static MIB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    if !crate::opt_in!("VICTORY_PED_PRIORITY") {
+        return None;
+    }
+    let mib = *MIB.get_or_init(|| {
+        std::env::var("VICTORY_PED_RESERVE_MB").ok().and_then(|s| s.trim().parse().ok()).unwrap_or(0)
+    });
+    reserve_under(texture_limit(), mib)
+}
+
 /// Whether more host copies of textures the title fills may be made for
 /// shaders that pick textures by index (`draw.rs` `heap_textures`): always
 /// up to [`texture_floor_bytes`] bytes of them, beyond that while the card's
@@ -2270,7 +2291,7 @@ pub(crate) fn let_go_idle() {
     let mut extra = if keep && idle_ms >= 60_000 && most == u64::MAX
         && *BUDGET_SWEEP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_BUDGET_SWEEP").is_some_and(|v| v == "1"))
     {
-        BudgetSweep::new(texture_limit(), texture_filled())
+        BudgetSweep::new(prefetch_threshold().or_else(texture_limit), texture_filled())
     } else {
         BudgetSweep::default()
     };
@@ -3373,7 +3394,44 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // the log: `placed_filler_twins`).
     #[cfg(feature = "diagnostics")]
     count_twin(address, desc, &key);
-    let desc = &key;
+    if !crate::opt_in!("VICTORY_TEXTURE_AT_CACHE") {
+        return placed_lookup_or_create(address, &key);
+    }
+
+    // Inspired by LarpCity's LARP_TEXTURE_AT_CACHE. PLACED_TEXTURES owns
+    // each resource for the process lifetime. Its *host copy* can change,
+    // so remember only the resource identity, never a host view or mip.
+    // If entries ever become removable, invalidate this cache first.
+    type Entry = (u64, [u32; 14], usize);
+    const SLOTS: usize = 1024;
+    thread_local! {
+        // 72 KiB per recording thread on x64, allocated on first use.
+        static RECENT: Vec<std::cell::Cell<Entry>> = (0..SLOTS)
+            .map(|_| std::cell::Cell::new((0, [0; 14], 0)))
+            .collect();
+    }
+    let hash = (address ^ u64::from(key[2]).rotate_left(32) ^ u64::from(key[7]))
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let index = (hash >> (64 - SLOTS.trailing_zeros())) as usize;
+    RECENT.try_with(|slots| {
+        let slot = &slots[index];
+        let (at, desc, resource) = slot.get();
+        if resource != 0 && at == address && desc == key {
+            return Some(resource as This);
+        }
+        // Do not cache failures. The caller still requests its mip on
+        // every hit, including after a host copy was evicted.
+        let made = placed_lookup_or_create(address, &key)?;
+        slot.set((address, key, made as usize));
+        Some(made)
+    })
+    .unwrap_or_else(|_| placed_lookup_or_create(address, &key))
+}
+
+/// The shared table remains the sole authority for creating and publishing
+/// resources. The key already follows VICTORY_PLACED_FILLER.
+#[cfg(windows)]
+fn placed_lookup_or_create(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&r) = map.get(&(address, *desc)) {
         return Some(r as This);
@@ -3974,6 +4032,17 @@ mod tests {
         }
     }
 
+
+    #[test]
+    #[cfg(windows)]
+    fn the_character_reserve_only_reduces_a_fixed_prefetch_threshold() {
+        assert_eq!(reserve_under(None, 8), None);
+        assert_eq!(reserve_under(Some(0), 8), None);
+        assert_eq!(reserve_under(Some(600 << 20), 0), None);
+        assert_eq!(reserve_under(Some(600 << 20), 8), Some(592 << 20));
+        assert_eq!(reserve_under(Some(64 << 20), 32), Some(60 << 20));
+        assert_eq!(reserve_under(Some(600 << 20), u64::MAX), Some(568 << 20));
+    }
 
     /// The packed sky and light formats. Transfer two distinct
     /// patterns per list, repeat the reads, then reuse the intermediate

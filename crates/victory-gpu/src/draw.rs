@@ -555,17 +555,59 @@ struct Batch {
 /// as the executions after the first may read theirs from another one.
 static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
 
-/// [`ARGUMENT_COPIES`] that live, and `first` put in front of them.
-fn argument_copies(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Resource)> {
-    let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
-    let live: Vec<_> = copies.iter().filter_map(std::sync::Weak::upgrade).filter(|s| s.id() != first.id()).collect();
-    *copies = std::iter::once(first)
-        .chain(&live)
-        .take(crate::indirect::batch::SOURCES)
-        .map(std::sync::Arc::downgrade)
-        .collect();
-    live.iter().map(|s| (s.id(), s.buffer.clone())).collect()
+// Source zero is always the copy that prompted the new batch.
+const RECENT_SOURCES: usize = crate::indirect::batch::SOURCES - 1;
+
+/// Keep the live predecessors in binding order. Reuse the weak list in
+/// place and pin just the sources the clamp can bind, outside the lock.
+fn remember_sources<T>(
+    copies: &mut Vec<std::sync::Weak<T>>,
+    first: &std::sync::Arc<T>,
+    id: impl Fn(&T) -> u64,
+) -> [Option<std::sync::Arc<T>>; RECENT_SOURCES] {
+    let mut live = std::array::from_fn(|_| None);
+    let mut used = 0;
+    let current = id(first);
+    copies.retain(|weak| {
+        if used == RECENT_SOURCES {
+            return false;
+        }
+        let Some(copy) = weak.upgrade() else { return false };
+        if id(&copy) == current {
+            return false;
+        }
+        live[used] = Some(copy);
+        used += 1;
+        true
+    });
+    copies.insert(0, std::sync::Arc::downgrade(first));
+    live
 }
+
+#[cfg(test)]
+mod recent_source_tests {
+    use super::remember_sources;
+    use std::sync::Arc;
+
+    #[test]
+    fn binding_order_skips_dead_and_current_sources_and_evicts_the_oldest() {
+        let mut copies = Vec::new();
+        let mut remember = |first: &Arc<u64>| {
+            remember_sources(&mut copies, first, |s| *s).map(|s| s.map(|s| *s))
+        };
+        let [a, b, c, d, e] = [1, 2, 3, 4, 5].map(Arc::new);
+        assert_eq!(remember(&a), [None, None, None]);
+        remember(&b);
+        remember(&c);
+        remember(&d);
+        assert_eq!(remember(&e), [Some(4), Some(3), Some(2)]);
+        drop(d);
+        assert_eq!(remember(&c), [Some(5), Some(2), None]);
+        assert_eq!(remember(&c), [Some(5), Some(2), None]);
+    }
+}
+
+mod ped;
 
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
@@ -1774,18 +1816,16 @@ impl State {
             if sampler_heap.is_none() {
                 sampler_heap = crate::host::host().and_then(|h| h.fallback_sampler_heap().cloned());
             }
-            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
-            if let Some(h) = view_heap {
+            let mut heaps = [None, None];
+            let mut count = 0;
+            for h in [view_heap, sampler_heap].into_iter().flatten() {
                 list.keep(&h);
-                heaps.push(Some(h));
+                heaps[count] = Some(h);
+                count += 1;
             }
-            if let Some(h) = sampler_heap {
-                list.keep(&h);
-                heaps.push(Some(h));
-            }
-            if !heaps.is_empty() {
+            if count != 0 {
                 // SAFETY: an open list and shader-visible heaps.
-                unsafe { l.SetDescriptorHeaps(&heaps) };
+                unsafe { l.SetDescriptorHeaps(&heaps[..count]) };
             }
             self.host_heaps = self.heaps;
             self.host_heaps_set = true;
@@ -1831,6 +1871,9 @@ impl State {
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
+            }
+            if !compute && crate::opt_in!("VICTORY_PED_PRIORITY") && stage.shader.stage == "pixel" {
+                let _ = ped::note(self, &stage.shader.hash, &t.used);
             }
             if stage.shader.ambient.is_some() {
                 self.ambient_tables.clear();
@@ -2951,7 +2994,14 @@ impl State {
         // With `VICTORY_BAKE_SOURCES=full` that run goes on as if the card
         // had room, within its own bytes.
         let forced = only && bake_sources_mode().0 == BakeMode::Full;
-        let mut room = forced || crate::resource::room(memory);
+        let baking = crate::texture::BAKING.get();
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let ordinary = !only && !required && !baking && sync.is_none();
+        let prefetch = if ordinary { crate::resource::prefetch_threshold() } else { None };
+        let can_allocate = forced || crate::resource::room(memory);
+        // A character request may take a slice of the fixed budget. The
+        // ordinary pass cannot wake all held slots to fill that slice.
+        let mut room = can_allocate && prefetch.is_none_or(|n| crate::resource::texture_filled() < n);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
@@ -2962,13 +3012,11 @@ impl State {
             once!("textures picked by index: the card has no room for more; they wait");
         }
         let mut refused = 0;
-        let baking = crate::texture::BAKING.get();
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
-        let (due, on_time) = if let Some(slots) = &sources {
+        let (due, on_time, ped_count) = if let Some(slots) = &sources {
             // The bake draw's own, due or not, held or not.
             let due = host.texture_slots_queued(slots);
             let on_time = due.len();
-            (due, on_time)
+            (due, on_time, 0)
         } else {
             // Room again: the slots held back while the card was full are due
             // now (`full_card_pass`).
@@ -2993,7 +3041,9 @@ impl State {
             if room {
                 host.texture_slots_waiting(frame);
             }
-            let (mut due, census) = host.texture_slots_due(frame, if baking { 1 << 16 } else { 4096 });
+            let ped_room = can_allocate && ordinary && crate::opt_in!("VICTORY_PED_PRIORITY");
+            let (mut due, census, ped_count) =
+                host.texture_slots_for_pass(frame, if baking { 1 << 16 } else { 4096 }, ped_room);
             // (Those that are due later after all that are due.)
             let on_time = due.len();
             if baking {
@@ -3011,7 +3061,7 @@ impl State {
             // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
             // room, and every five seconds after it).
             Self::card_accounting(heap, host, frame, room);
-            (due, on_time)
+            (due, on_time, ped_count)
         };
         // What a run for a bake draw's own may upload.
         let sourced_at_most = bake_sources_mode().1;
@@ -3081,7 +3131,15 @@ impl State {
             BAKE_SERVED.store(0, Ordering::Relaxed);
         }
         let mut served = true;
-        for (index, write) in due {
+        for (ordinal, (index, write)) in due.into_iter().enumerate() {
+            let ped = ordinal < ped_count;
+            if ped {
+                static PICKS: AtomicU64 = AtomicU64::new(0);
+                let n = PICKS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 16 || n.is_power_of_two() {
+                    tracing::info!(frame, index, write, ordinal, ped_count, "character texture at queue front");
+                }
+            }
             // A run for a bake draw's own ends at its own bytes, not at the
             // frame's budget or time.
             if only {
@@ -3218,7 +3276,12 @@ impl State {
             // had its colour only in the launches that entered the world
             // under the line. `VICTORY_REUPLOAD_WHEN_FULL=0`: refused, as
             // before.
-            if !room {
+            let has_room = match prefetch {
+                Some(_) if ped => crate::resource::room(memory),
+                Some(limit) => room && crate::resource::texture_filled() < limit,
+                None => room,
+            };
+            if !has_room {
                 let has_its_texture = reupload_when_full()
                     && heap.handle(index).is_some_and(|handle| host.texture_slot_made_from(index, handle));
                 if !has_its_texture {
@@ -4310,22 +4373,18 @@ impl State {
             let Some(host) = heap.host() else {
                 continue;
             };
-            let mut selected: Vec<u32> = group
-                .indexed
-                .iter()
-                .map(|index| {
-                    let constant = self.user_value(
-                        compute,
-                        index.constant_slot,
-                        RootType::Constants,
-                        index.constant_dword,
-                    );
-                    // The shader adds i32 byte offsets and shifts by 5.
-                    index.byte_offset.wrapping_add(constant << index.shift) / 32
-                })
-                .collect();
-            selected.sort_unstable();
-            selected.dedup();
+            let mut selected = Few::<u32, 8>::default();
+            for index in &group.indexed {
+                let constant = self.user_value(
+                    compute,
+                    index.constant_slot,
+                    RootType::Constants,
+                    index.constant_dword,
+                );
+                // The shader adds i32 byte offsets and shifts by 5.
+                selected.push(index.byte_offset.wrapping_add(constant << index.shift) / 32);
+            }
+            selected.sort_unique();
             let n = (group.max_dword / 8).max(selected.last().copied().unwrap_or(0)) + 1;
             let last = table.checked_add(u64::from(n - 1) * 32);
             if n > crate::descriptor::host::DYNAMIC
@@ -4369,7 +4428,7 @@ impl State {
                         readable(list, u.kind, &view);
                     }
                 }
-                for k in selected {
+                for &k in selected.iter() {
                     if group.entry(k).is_some() {
                         continue;
                     }
@@ -4416,8 +4475,15 @@ impl State {
             // which may lie over slots shaders pick by index, only the ones
             // the shader names.)
             if let Some(title) = title_first {
-                for k in (0..n).filter(|&k| n <= 64 || group.entry(k).is_some()) {
-                    host.slot_tabled(title + k);
+                if n <= 64 {
+                    for k in 0..n {
+                        host.slot_tabled(title + k);
+                    }
+                } else {
+                    // Every declaration is within n by construction (max_dword).
+                    for &(k, _) in &group.by_descriptor {
+                        host.slot_tabled(title + k);
+                    }
                 }
             }
             let list_views = crate::descriptor::host::list_views();
@@ -4428,18 +4494,21 @@ impl State {
             let recording = self.recording;
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            // Walk the two sorted, unique sets once. Consume both before any
+            // fast path continues; a direct declaration still wins a tie.
+            let mut direct = group.by_descriptor.iter().copied().peekable();
+            let mut indexed = selected.iter().copied().peekable();
             for k in 0..n {
                 let index = first + k;
+                let used = direct.next_if(|d| d.0 == k).map(|(_, i)| &entries[i]);
+                let chosen = indexed.next_if_eq(&k).is_some();
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
-                    let kind = group
-                        .entry(k)
-                        .map(|u| u.kind)
-                        .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
+                    let kind = used.map(|u| u.kind).or(if chosen { listed.kind } else { None });
                     let was = (listed.ready, listed.tabled);
                     if let Some(kind) = kind {
                         let tested = TESTED_DEPTH.get();
@@ -4473,7 +4542,6 @@ impl State {
                     }
                     continue;
                 }
-                let used = group.entry(k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
                         // Renderer port 5: title memory in place is the
@@ -4500,9 +4568,7 @@ impl State {
                     }
                     Some(view) => {
                         host.make_at(index, &view);
-                        let kind = used.map(|u| u.kind).or_else(|| {
-                            selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
-                        });
+                        let kind = used.map(|u| u.kind).or_else(|| if chosen { view_kind(&view) } else { None });
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
                         }
@@ -4803,7 +4869,12 @@ impl State {
             return Some((b.scratch.clone(), at));
         }
         self.batch = None;
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let live = {
+            let mut copies = ARGUMENT_COPIES.lock().unwrap_or_else(|e| e.into_inner());
+            remember_sources(&mut copies, args, |s| s.id())
+        };
+        let recent = live.iter().flatten().map(|s| (s.id(), &s.buffer));
+        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), recent)?;
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
         let at = table.place(id, offset, kind)?;
@@ -5201,6 +5272,25 @@ impl<T: Copy, const N: usize> Few<T, N> {
                 self.many.extend_from_slice(&self.few);
             }
             self.many.push(what);
+        }
+    }
+}
+
+impl<T: Copy + Ord, const N: usize> Few<T, N> {
+    fn sort_unique(&mut self) {
+        if !self.many.is_empty() {
+            self.many.sort_unstable();
+            self.many.dedup();
+        } else if self.len > 1 {
+            self.few[..self.len].sort_unstable();
+            let mut kept = 1;
+            for i in 1..self.len {
+                if self.few[i] != self.few[kept - 1] {
+                    self.few[kept] = self.few[i];
+                    kept += 1;
+                }
+            }
+            self.len = kept;
         }
     }
 }
@@ -5609,6 +5699,22 @@ mod tests {
 #[cfg(test)]
 mod record_hash_tests {
     use super::{Few, RecordHash};
+
+    #[test]
+    fn selected_descriptors_are_sorted_and_unique_on_both_storage_paths() {
+        let source = [0, 0, 35, 1, 3, 3, 5, 35, 3, 1, u32::MAX];
+        for n in 0..=source.len() {
+            let mut indices = Few::<u32, 8>::default();
+            for &entry in &source[..n] {
+                indices.push(entry);
+            }
+            let mut expected = source[..n].to_vec();
+            expected.sort_unstable();
+            expected.dedup();
+            indices.sort_unique();
+            assert_eq!(&*indices, expected.as_slice());
+        }
+    }
 
     #[test]
     fn a_few_things_are_kept_in_order_however_many() {

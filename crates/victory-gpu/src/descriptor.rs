@@ -377,6 +377,8 @@ pub(crate) fn sync_heaps() {
         return;
     }
     let started = std::time::Instant::now();
+    let skip_tail = crate::opt_in!("VICTORY_HEAP_SKIP_TAIL");
+    let mut skipped = 0u64;
     let (mut pages, mut looked, mut mirrored, mut tabled, mut later) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let (mut views, mut bytes) = (0u64, 0u64);
     let mut spent = [0u64; 3];
@@ -439,6 +441,13 @@ pub(crate) fn sync_heaps() {
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
             for &(from, to) in parts.chunks(SYNC_PAGES).nth(n).unwrap_or_default() {
+                // Keep the write-watch take, page groups and draw-table path
+                // intact. A mixed page still gets the original full read,
+                // including its original failure semantics on a remap.
+                let Some(slots) = slots_to_read(from, to, start as usize, step, mirrored_count, skip_tail) else {
+                    out.skipped += (to - from) as u64;
+                    continue;
+                };
                 // The page's records are read through the kernel, into a
                 // copy: a page the title unmaps meanwhile fails the read
                 // where 2,048 reads in place would fault.
@@ -449,7 +458,6 @@ pub(crate) fn sync_heaps() {
                 out.pages += 1;
                 out.views += u64::from(crate::watch::guarded(from, to));
                 out.bytes += (to - from) as u64;
-                let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                 // A record that straddles the range's ends is left
                 // to the range that holds its first byte.
                 let first = ((from - start as usize) as u64).div_ceil(step).max(slots.start);
@@ -513,6 +521,7 @@ pub(crate) fn sync_heaps() {
         for part in found {
             let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
             pages += part.pages;
+            skipped += part.skipped;
             views += part.views;
             bytes += part.bytes;
             looked += part.looked;
@@ -544,7 +553,7 @@ pub(crate) fn sync_heaps() {
         count.fetch_add(n, Relaxed);
     }
     let [taking, reading, making] = spent;
-    for (count, n) in SYNC_SPLIT.iter().zip([views, bytes, taking, reading, making]) {
+    for (count, n) in SYNC_SPLIT.iter().zip([views, bytes, taking, reading, making, skipped]) {
         count.fetch_add(n, Relaxed);
     }
     for (count, n) in SYNCED_KINDS.iter().zip(kinds) {
@@ -562,6 +571,7 @@ static SYNCED_KINDS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::ato
 #[derive(Default)]
 struct SyncPart {
     pages: u64,
+    skipped: u64,
     views: u64,
     bytes: u64,
     looked: u64,
@@ -591,9 +601,10 @@ pub(crate) static SYNCED: [std::sync::atomic::AtomicU64; 7] = [const { std::sync
 
 /// The same, of [`SYNCED`]'s pages: those in view memory that was guarded;
 /// bytes read; nanoseconds asking what was written, reading it and comparing
-/// it with what was last seen, making views.
+/// it with what was last seen, making views. Last, bytes never requested
+/// from pages entirely outside the mirrored prefix.
 #[cfg(windows)]
-static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// With the frame line: what [`sync_heaps`] did per frame over `frames`.
 /// Nothing while no heap page changed.
@@ -613,7 +624,13 @@ pub(crate) fn sync_line(frames: f64) {
         );
     }
     let [pages, looked, mirrored, micros, tabled, later, waited] = [0, 1, 2, 3, 4, 5, 6].map(|i| SYNCED[i].swap(0, std::sync::atomic::Ordering::Relaxed));
-    let split = [0, 1, 2, 3, 4].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
+    let split = [0, 1, 2, 3, 4, 5].map(|i| SYNC_SPLIT[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64);
+    if split[5] > 0.0 {
+        tracing::info!(
+            "descriptor reads not requested past the host cap per frame (VICTORY_HEAP_SKIP_TAIL=1): {:.2} MiB",
+            split[5] / frames / (1 << 20) as f64
+        );
+    }
     let kinds = [0, 1, 2, 3, 4].map(|i| SYNCED_KINDS[i].swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / frames);
     if pages == 0 {
         return;
@@ -642,6 +659,22 @@ pub(crate) fn sync_line(frames: f64) {
         split[3] / 1e6 / frames,
         split[4] / 1e6 / frames
     );
+}
+
+/// The mirror scan cannot produce a slot from a page beyond the cap.
+/// Host slots there are reserved for per-draw tables. Their draws still
+/// fetch the title records independently, even when this scan skips a page.
+#[cfg(windows)]
+fn slots_to_read(
+    from: usize,
+    to: usize,
+    start: usize,
+    step: u64,
+    count: u32,
+    skip_tail: bool,
+) -> Option<std::ops::Range<u64>> {
+    let slots = changed_slots(from, to, start, step, count);
+    (!skip_tail || !slots.is_empty()).then_some(slots)
 }
 
 /// Title descriptor slots in a changed byte range that have host counterparts.
@@ -1737,6 +1770,45 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn heap_skip_tail_preserves_mixed_pages_and_partial_slots() {
+        let start = 0x1000usize;
+        for step in [16usize, 32] {
+            let cap = 5u32;
+            let past = start + cap as usize * step;
+            let slots = |from, to, trim| slots_to_read(from, to, start, step as u64, cap, trim);
+            assert_eq!(slots(past - 1, past + step, true), Some(4..5));
+            assert_eq!(slots(start, past + step, true), Some(0..5));
+            assert_eq!(slots(past, past + 1, false), Some(5..5));
+            assert_eq!(slots(past, past + 1, true), None);
+            assert_eq!(slots(past + 1, past + step, true), None);
+            assert_eq!(slots_to_read(start, past, start, step as u64, 0, true), None);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn heap_skip_tail_preserves_every_intersecting_record_in_order() {
+        let page = crate::watch::PAGE;
+        for step in [16usize, 32] {
+            for start in [page, page + 64] {
+                let boundary = (2 * page - start) / step;
+                for count in [boundary - 1, boundary, boundary + 1, 2 * boundary] {
+                    for trim in [false, true] {
+                        let mut got = Vec::new();
+                        for (from, to) in [(start, 2 * page), (2 * page, 3 * page), (3 * page, 4 * page)] {
+                            let slots = slots_to_read(from, to, start, step as u64, count as u32, trim);
+                            assert_eq!(slots.is_some(), !trim || from < start + count * step);
+                            got.extend(slots.into_iter().flatten());
+                        }
+                        assert!(got.into_iter().eq(0..count as u64));
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(windows)]

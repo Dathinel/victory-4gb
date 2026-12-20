@@ -2224,6 +2224,8 @@ struct CardWork {
     fetch: Prelude,
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    /// A separate, optional variant for pre-submission hashes only.
+    hash_batch: Option<hash_batch::Pipeline>,
     /// One dword per piece compared, odd where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (ID3D12Resource, usize, u64),
@@ -2274,6 +2276,23 @@ groupshared uint4 parts[64];
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     uint piece = first + id.x;
+#ifdef VICTORY_CARD_HASH_BATCH
+#if VICTORY_CARD_HASH_BATCH == 2
+    // Up to three whole runs. The first word's marker takes precedence
+    // over the short format because the second gap can use all 16 bits.
+    if (compare == 0u && (first & 0x80000000u) != 0u) {
+        uint gap = id.x < (pieces & 65535u) ? 0u :
+            (id.x < (pieces >> 16u) ? (out_at & 65535u) : (out_at >> 16u));
+        piece = (first & 65535u) + id.x + gap;
+    } else
+#endif
+    // Only for mode 0. Each group gets one exact piece, without
+    // visiting any holes between the runs. See hash_batch::pack.
+    if (compare == 0u && (out_at & 0x80000000u) != 0u) {
+        uint offsets = id.x < 4u ? pieces : out_at;
+        piece = first + ((offsets >> ((id.x & 3u) * 8u)) & 127u);
+    }
+#endif
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
     uint hi = min((piece + 1u) * 65536u - skew, size);
@@ -3042,6 +3061,10 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    coalesce_ranges(ranges);
+}
+
+fn coalesce_ranges(ranges: &mut Vec<(usize, usize)>) {
     ranges.sort_unstable();
     // The second argument is the element dedup_by keeps. It can
     // already contain the union of several preceding intervals.
@@ -3322,12 +3345,144 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
     (!placed.is_empty() && place::read_by(runs, placed)).then_some(WHY_READ)
 }
 
+type RefreshSpan = (std::sync::Arc<crate::shadow::Shadow>, usize, usize);
+
+/// As in Vodka's SubmitCopies, group refreshes once, in list order. The
+/// kernel cannot be asked about all memory (e.g. guarded views), but all
+/// refreshes must participate in the check against outstanding writes.
+struct RefreshRequest {
+    span: RefreshSpan,
+    ask: Option<(usize, usize)>,
+    #[cfg(feature = "diagnostics")]
+    count: u64,
+}
+
+#[derive(Default)]
+struct RefreshPlan {
+    by_copy: ByCopy<usize>,
+    requests: Vec<RefreshRequest>,
+    ranges: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    // Take the scratch out while planning. No borrow across a watch or a
+    // relay wait, and no resource references left here between submissions.
+    static REFRESH_PLAN: std::cell::Cell<RefreshPlan> = std::cell::Cell::new(RefreshPlan::default());
+}
+
+impl RefreshPlan {
+    fn gather(runs: &[&HostList]) -> Self {
+        let mut plan = REFRESH_PLAN.take();
+        for list in runs {
+            for step in &list.deferred().copies {
+                let Step::Refresh(shadow, address, len) = step else { continue };
+                let (a, b) = (*address, *address + *len);
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let at = *plan.by_copy.entry(key).or_insert_with(|| {
+                    plan.requests.push(RefreshRequest {
+                        span: (shadow.clone(), a, b),
+                        ask: None,
+                        #[cfg(feature = "diagnostics")]
+                        count: 0,
+                    });
+                    plan.requests.len() - 1
+                });
+                let entry = &mut plan.requests[at];
+                entry.span.1 = entry.span.1.min(a);
+                entry.span.2 = entry.span.2.max(b);
+                if shadow.asked_ahead() {
+                    let asked = entry.ask.get_or_insert((a, b));
+                    *asked = (asked.0.min(a), asked.1.max(b));
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    entry.count += 1;
+                }
+            }
+        }
+        plan.ranges.extend(plan.requests.iter().filter_map(|r| r.ask));
+        plan
+    }
+
+    // Only the bounds are immutable. A relay landing can change the pending
+    // set even during the first watch, and after each retry in settle_stale.
+    fn pending(&self) -> Vec<RefreshSpan> {
+        let sparse = crate::opt_in!("VICTORY_SPARSE_PENDING");
+        let mut spans = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let mut skipped = 0;
+        for request in &self.requests {
+            let shadow = &request.span.0;
+            if sparse && !shadow.ever_pending() {
+                #[cfg(feature = "diagnostics")]
+                {
+                    skipped += request.count;
+                }
+                continue;
+            }
+            if shadow.writes_pending() {
+                spans.push(request.span.clone());
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if skipped != 0 {
+            SPARSE_PENDING.fetch_add(skipped, Ordering::Relaxed);
+        }
+        spans
+    }
+
+    fn recycle(mut self) {
+        self.requests.clear();
+        self.by_copy.clear();
+        self.ranges.clear();
+        REFRESH_PLAN.set(self);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn refresh_plan_keeps_copy_order_rechecks_landings_and_clears_owners() {
+    use std::sync::Arc;
+    let Some(device) = host() else { return };
+    let data = [0u8; 8192];
+    let a = data.as_ptr() as usize;
+    let b = a + 4096;
+    let one = Arc::new(crate::shadow::land_tests::copy_of(a, 4096).unwrap());
+    let two = Arc::new(crate::shadow::land_tests::copy_of(b, 4096).unwrap());
+    let list = device.new_list().unwrap();
+    let next = device.new_list().unwrap();
+    list.defer_refresh(&one, a + 32, 8);
+    list.defer_refresh(&two, b, 64);
+    next.defer_refresh(&one, a + 8, 8);
+    list.close();
+    next.close();
+    one.writing(a + 32, 8);
+    two.writing(b, 64);
+    let owners = Arc::strong_count(&one);
+    let plan = RefreshPlan::gather(&[&list, &next, &list]);
+    let spans = || plan.pending().into_iter().map(|(_, lo, hi)| (lo, hi)).collect::<Vec<_>>();
+    assert_eq!(plan.ranges, [(a + 8, a + 40), (b, b + 64)]);
+    assert_eq!(spans(), plan.ranges);
+    one.copy_back_done(&[(a + 32, a + 40)]);
+    assert_eq!(spans(), [(b, b + 64)]);
+    two.copy_back_done(&[(b, b + 64)]);
+    assert!(spans().is_empty());
+    plan.recycle();
+    assert_eq!(Arc::strong_count(&one), owners);
+    let empty = RefreshPlan::gather(&[]);
+    assert!(empty.by_copy.is_empty() && empty.ranges.is_empty() && empty.requests.is_empty());
+    empty.recycle();
+}
+
 /// With flights in the air, after the submission's write-watch asking:
 /// whether `runs` refresh a range of a host copy that a flight's shaders
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
-fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> {
+fn stale_under_flights(runs: &[&HostList], plan: Option<&RefreshPlan>) -> Vec<RefreshSpan> {
+    if let Some(plan) = plan {
+        return keep_stale(plan.pending());
+    }
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
@@ -3335,9 +3490,19 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
     // Where each copy is in it, if shaders may be writing it (none begins to
     // while this runs): a frame has 20,000 refreshes of some 4,500 copies.
     let mut places: ByCopy<Option<usize>> = ByCopy::default();
+    let sparse = crate::opt_in!("VICTORY_SPARSE_PENDING");
+    #[cfg(feature = "diagnostics")]
+    let mut skipped = 0u64;
     for list in runs {
         for step in &list.deferred().copies {
             if let Step::Refresh(shadow, address, len) = step {
+                if sparse && !shadow.ever_pending() {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        skipped += 1;
+                    }
+                    continue;
+                }
                 let place = places.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| {
                     shadow.writes_pending().then(|| {
                         spans.push((shadow.clone(), *address, *address + *len));
@@ -3351,6 +3516,14 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    if skipped != 0 {
+        SPARSE_PENDING.fetch_add(skipped, Ordering::Relaxed);
+    }
+    keep_stale(spans)
+}
+
+fn keep_stale(mut spans: Vec<RefreshSpan>) -> Vec<RefreshSpan> {
     if late_exact() {
         // The title's bytes are put in beside the flights' writes; a
         // settle is still due where that could not be done. At most this
@@ -4020,6 +4193,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+pub(crate) mod hash_batch;
 #[cfg(any(test, feature = "diagnostics"))]
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
@@ -4600,12 +4774,14 @@ impl Host {
             })?;
             #[cfg(feature = "diagnostics")]
             name(&pso, || crate::replay::play::COMPARE.into());
+            let hash_batch = hash_batch::pipeline(&self.device, &root);
             Ok(CardWork {
                 sync: vec![list()?],
                 check: vec![list()?],
                 fetch: list()?,
                 root,
                 pso,
+                hash_batch,
                 differs: (differs, data as usize, RESULTS),
                 fetched: None,
                 taken: 0,
@@ -4633,7 +4809,7 @@ impl Host {
         }
         // The ranges this submission's shaders may write, per copy.
         let declared: Vec<Declared> = declared.iter().filter(|(shadow, _)| shadow.carded()).cloned().collect();
-        let declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
+        let mut declared = if crate::picked::lands() { crate::picked::with(declared, &picked.written) } else { declared };
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
@@ -4730,8 +4906,10 @@ impl Host {
                         list.ResourceBarrier(&sent);
                     }
                     list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
+                    list.SetPipelineState(work.hash_batch.as_ref().map_or(&work.pso, |p| &p.pso));
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    let joins = rehash_runs() || own.is_some();
+                    let mut runs = Vec::new();
                     for (shadow, ranges) in &dirty {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
@@ -4744,28 +4922,25 @@ impl Host {
                         // pieces and flags those whose hash is another.
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        let joins = rehash_runs() || own.is_some();
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
+                        // Reuse the storage, but start a new set of passes for each binding.
+                        runs.clear();
+                        if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                            runs.push(shadow.card_run(0, usize::MAX));
                         } else {
-                            // (In order: the next of the same piece, of the
-                            // tens of thousands there are, says nothing.)
-                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                            for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                                match runs.last_mut() {
-                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                    _ => runs.push(run),
+                            for &(a, b) in ranges {
+                                let run = shadow.card_run(a, b);
+                                if joins {
+                                    crate::shadow::push_piece_run(&mut runs, run);
+                                } else {
+                                    runs.push(run);
                                 }
                             }
-                            runs
-                        };
-                        // The same pieces in fewer passes (`rehash_runs`).
-                        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            card_pass(list, &run, size as u32, 0, 0);
                         }
+                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                        let pipeline = work.hash_batch.as_ref().filter(|_| joins && size <= u64::from(u32::MAX));
+                        let issued = hash_batch::record(list, &runs, size as u32, pipeline);
+                        CARD_PASSES[0].fetch_add(issued as u64, Ordering::Relaxed);
+                        hash_batch::saved(runs.len() - issued);
                     }
                     list.Close()?;
                     self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -4790,18 +4965,11 @@ impl Host {
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
-        for (shadow, ranges) in &declared {
-            let mut sorted = ranges.clone();
-            sorted.sort_unstable();
-            let mut spans: Vec<(usize, usize)> = Vec::new();
-            for (from, to) in sorted {
-                match spans.last_mut() {
-                    Some(last) if from <= last.1 => last.1 = last.1.max(to),
-                    _ => spans.push((from, to)),
-                }
-            }
+        for (shadow, ranges) in &mut declared {
+            // Already private to this plan, no need for another copy and output vector.
+            coalesce_ranges(ranges);
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
-            for (from, to) in spans {
+            for &(from, to) in ranges.iter() {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
@@ -5824,8 +5992,9 @@ impl Host {
         &self,
         submitted: &mut u64,
         runs: &[&HostList],
-        mut stale: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+        mut stale: Vec<RefreshSpan>,
         ranges: &[(usize, usize)],
+        plan: Option<&RefreshPlan>,
     ) {
         if relay_exact() && card_steps::stage() > 0 {
             for _ in 0..3 {
@@ -5833,7 +6002,7 @@ impl Host {
                 blame_stale(&stale);
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
                 crate::watch::ask_once(ranges);
-                stale = stale_under_flights(runs);
+                stale = stale_under_flights(runs, plan);
                 if stale.is_empty() {
                     return;
                 }
@@ -5988,24 +6157,31 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
-            for list in runs {
-                for step in &list.deferred().copies {
-                    if let Step::Refresh(shadow, address, len) = step
-                        && shadow.asked_ahead()
-                    {
-                        let span = spans
-                            .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                            .or_insert((*address, *address + *len));
-                        *span = (span.0.min(*address), span.1.max(*address + *len));
+            let plan = (behind && crate::opt_in!("VICTORY_REFRESH_PLAN")).then(|| RefreshPlan::gather(runs));
+            let original: Vec<_>;
+            let ranges = if let Some(plan) = &plan {
+                plan.ranges.as_slice()
+            } else {
+                let mut spans: ByCopy<(usize, usize)> = ByCopy::default();
+                for list in runs {
+                    for step in &list.deferred().copies {
+                        if let Step::Refresh(shadow, address, len) = step
+                            && shadow.asked_ahead()
+                        {
+                            let span = spans
+                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                                .or_insert((*address, *address + *len));
+                            *span = (span.0.min(*address), span.1.max(*address + *len));
+                        }
                     }
                 }
-            }
-            let ranges: Vec<(usize, usize)> = spans.into_values().collect();
+                original = spans.into_values().collect();
+                original.as_slice()
+            };
             #[cfg(feature = "diagnostics")]
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&ranges);
+            crate::watch::ask_once(ranges);
             #[cfg(feature = "diagnostics")]
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
@@ -6019,13 +6195,16 @@ impl Host {
                     upcheck::reads(runs);
                 }
             }
-            let stale = if behind { stale_under_flights(runs) } else { Vec::new() };
+            let stale = if behind { stale_under_flights(runs, plan.as_ref()) } else { Vec::new() };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &ranges);
+                self.settle_stale(&mut submitted, runs, stale, ranges, plan.as_ref());
                 settled += settling.elapsed();
             }
-        } else if behind && !stale_under_flights(runs).is_empty() {
+            if let Some(plan) = plan {
+                plan.recycle();
+            }
+        } else if behind && !stale_under_flights(runs, None).is_empty() {
             let settling = std::time::Instant::now();
             self.settle(&mut submitted, WHY_STALE);
             settled += settling.elapsed();
@@ -8009,9 +8188,17 @@ impl Split {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+static SPARSE_PENDING: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The split of the preparing, per frame, for the frame-rate line.
 #[cfg(feature = "diagnostics")]
 fn split_line(frames: f64) {
+    let skipped = SPARSE_PENDING.swap(0, Ordering::Relaxed);
+    if skipped != 0 {
+        tracing::info!("refreshes of copies with no previous shader writes per frame (VICTORY_SPARSE_PENDING): {:.1}",
+            skipped as f64 / frames);
+    }
     let ms: Vec<f64> = SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let f: Vec<f64> = FLUSHES.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let e: Vec<f64> = crate::watch::early_asks().iter().map(|&n| n as f64 / frames).collect();
@@ -9296,6 +9483,7 @@ impl Meter {
                     if rehash_runs() { "on" } else { "off" }
                 );
             }
+            hash_batch::report(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             if wc_left > 0.0 {
                 tracing::info!(

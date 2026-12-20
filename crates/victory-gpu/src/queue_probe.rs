@@ -202,6 +202,13 @@ pub(crate) fn line() {
         p.advance(crate::host::now_us());
         std::mem::take(&mut p.closed)
     };
+    if let Some(views) = crate::watch::soft() {
+        let [noted, spared, realized, reads] = (views.totals)();
+        let [guards, aliases] = crate::watch::soft_view_guards();
+        tracing::info!(
+            "VIctory soft views cumulative noted={noted} spared={spared} realized={realized} reads={reads} guards={guards} aliases={aliases}"
+        );
+    }
     let [unknown, empty, blocked, waking, running, present] = s.time.by_phase;
     let [io, map, sweep, retire, close, submit, relay, lock, views, batch] = s.time.overlap;
     let [e_io, e_map, e_sweep, e_retire, e_close, e_submit, e_relay, e_lock, e_views, e_batch] = s.time.during_empty;
